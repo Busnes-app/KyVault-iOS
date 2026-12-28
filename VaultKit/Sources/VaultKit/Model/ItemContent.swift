@@ -6,9 +6,14 @@ public struct LoginURI: Equatable, Sendable, Identifiable {
     public var uri: String
     /// How it is compared with a website; nil is the usual way (`URIMatch`).
     public var match: Int?
+    /// Its place in the list it was read from. What else that entry holds is kept when it is saved.
+    var source: Int?
 
-    public init(uri: String = "", match: Int? = nil) {
+    public init(uri: String = "", match: Int? = nil) { self.init(uri: uri, match: match, source: nil) }
+
+    init(uri: String, match: Int?, source: Int?) {
         id = UUID()
+        self.source = source
         self.uri = uri
         self.match = match
     }
@@ -24,9 +29,16 @@ public struct CustomField: Equatable, Sendable, Identifiable {
     public var value: String
     public var kind: Kind
     public var linkedID: Int?
+    /// As in `LoginURI`.
+    var source: Int?
 
     public init(name: String = "", value: String = "", kind: Kind = .text, linkedID: Int? = nil) {
+        self.init(name: name, value: value, kind: kind, linkedID: linkedID, source: nil)
+    }
+
+    init(name: String, value: String, kind: Kind, linkedID: Int?, source: Int?) {
         id = UUID()
+        self.source = source
         self.name = name
         self.value = value
         self.kind = kind
@@ -41,6 +53,7 @@ public struct CustomField: Equatable, Sendable, Identifiable {
 public struct OldPassword: Equatable, Sendable {
     public let password: String
     public let lastUsed: String
+    var source: Int?
     public var date: Date? { Date(vaultDate: lastUsed) }
 }
 
@@ -99,17 +112,20 @@ extension ItemContent {
         notes = try open(raw["notes"]) ?? ""
         let part = raw[kind.field] ?? .null
         for field in kind.fields { values[field.id] = try open(part[Self.wireName(field.id, in: part)]) }
-        uris = try (part["uris"]?.array ?? []).compactMap { entry in
-            try open(entry["uri"]).map { LoginURI(uri: $0, match: entry["match"]?.int) }
+        uris = try (part["uris"]?.array ?? []).enumerated().compactMap { index, entry in
+            try open(entry["uri"]).map { LoginURI(uri: $0, match: entry["match"]?.int, source: index) }
         }
-        fields = try (raw["fields"]?.array ?? []).map { entry in
+        fields = try (raw["fields"]?.array ?? []).enumerated().map { index, entry in
             CustomField(
                 name: try open(entry["name"]) ?? "", value: try open(entry["value"]) ?? "",
-                kind: entry["type"]?.int.flatMap(CustomField.Kind.init) ?? .hidden, linkedID: entry["linkedId"]?.int
+                kind: entry["type"]?.int.flatMap(CustomField.Kind.init) ?? .hidden, linkedID: entry["linkedId"]?.int,
+                source: index
             )
         }
-        history = try (raw["passwordHistory"]?.array ?? []).compactMap { entry in
-            try open(entry["password"]).map { OldPassword(password: $0, lastUsed: entry["lastUsedDate"]?.string ?? "") }
+        history = try (raw["passwordHistory"]?.array ?? []).enumerated().compactMap { index, entry in
+            try open(entry["password"]).map {
+                OldPassword(password: $0, lastUsed: entry["lastUsedDate"]?.string ?? "", source: index)
+            }
         }
         hasPasskey = part["fido2Credentials"]?.array?.isEmpty == false
     }
@@ -119,6 +135,7 @@ extension ItemContent {
         func seal(_ value: String) throws -> JSON {
             value.isEmpty ? .null : .string(try EncString.encrypt(value, key: key))
         }
+        func number(_ int: Int?) -> JSON { int.map { .int(Int64($0)) } ?? .null }
         if name != old.name { raw["name"] = try seal(name) }
         if notes != old.notes { raw["notes"] = try seal(notes) }
         var part = raw[kind.field].flatMap { $0.isObject ? $0 : nil } ?? .object([:])
@@ -130,27 +147,38 @@ extension ItemContent {
             part["passwordRevisionDate"] = .string(now.vaultText)
         }
         if uris != old.uris {
+            let list = part["uris"]?.array ?? []
             part["uris"] = uris.isEmpty ? .null : .array(try uris.map { entry in
-                .object([
-                    "uri": try seal(entry.uri), "match": entry.match.map { .int(Int64($0)) } ?? .null,
-                    "uriChecksum": try seal(Data(SHA256.hash(data: Data(entry.uri.utf8))).base64EncodedString()),
-                ])
+                let before = old.uris.first { $0.source == entry.source && $0.source != nil }
+                var json = before?.source.map { list[$0] } ?? .object([:])
+                if before == nil || before?.match != entry.match { json["match"] = number(entry.match) }
+                if before?.uri != entry.uri {
+                    json["uri"] = try seal(entry.uri)
+                    json["uriChecksum"] = try seal(Data(SHA256.hash(data: Data(entry.uri.utf8))).base64EncodedString())
+                }
+                return json
             })
         }
         // Servers add this copy of the first address for old clients.
         if kind == .login { part["uri"] = nil }
         raw[kind.field] = part
         if fields != old.fields {
+            let list = raw["fields"]?.array ?? []
             raw["fields"] = fields.isEmpty ? .null : .array(try fields.map { field in
-                .object([
-                    "name": try seal(field.name), "value": try seal(field.value), "type": .int(Int64(field.kind.rawValue)),
-                    "linkedId": field.linkedID.map { .int(Int64($0)) } ?? .null,
-                ])
+                let before = old.fields.first { $0.source == field.source && $0.source != nil }
+                var json = before?.source.map { list[$0] } ?? .object([:])
+                if before == nil || before?.name != field.name { json["name"] = try seal(field.name) }
+                if before == nil || before?.value != field.value { json["value"] = try seal(field.value) }
+                if before?.kind != field.kind { json["type"] = number(field.kind.rawValue) }
+                if before == nil || before?.linkedID != field.linkedID { json["linkedId"] = number(field.linkedID) }
+                return json
             })
         }
         if history != old.history {
+            let list = raw["passwordHistory"]?.array ?? []
             raw["passwordHistory"] = .array(try history.map {
-                .object(["password": try seal($0.password), "lastUsedDate": .string($0.lastUsed)])
+                try $0.source.map { list[$0] }
+                    ?? .object(["password": try seal($0.password), "lastUsedDate": .string($0.lastUsed)])
             })
         }
     }
@@ -172,18 +200,20 @@ extension ItemContent {
         name = content["name"]?.text ?? ""
         notes = content["notes"]?.text ?? ""
         for field in kind.fields { values[field.id] = part[field.id]?.text }
-        uris = (part["uris"]?.array ?? []).compactMap { entry in
-            entry["uri"]?.text.map { LoginURI(uri: $0, match: entry["match"]?.int.map(Int.init)) }
+        uris = (part["uris"]?.array ?? []).enumerated().compactMap { index, entry in
+            entry["uri"]?.text.map { LoginURI(uri: $0, match: entry["match"]?.int.map(Int.init), source: index) }
         }
-        fields = (content["fields"]?.array ?? []).map { entry in
+        fields = (content["fields"]?.array ?? []).enumerated().map { index, entry in
             CustomField(
                 name: entry["name"]?.text ?? "", value: entry["value"]?.text ?? "",
                 kind: entry["type"]?.int.flatMap { CustomField.Kind(rawValue: Int($0)) } ?? .hidden,
-                linkedID: entry["linkedId"]?.int.map(Int.init)
+                linkedID: entry["linkedId"]?.int.map(Int.init), source: index
             )
         }
-        history = (content["passwordHistory"]?.array ?? []).compactMap { entry in
-            entry["password"]?.text.map { OldPassword(password: $0, lastUsed: entry["lastUsedDate"]?.text ?? "") }
+        history = (content["passwordHistory"]?.array ?? []).enumerated().compactMap { index, entry in
+            entry["password"]?.text.map {
+                OldPassword(password: $0, lastUsed: entry["lastUsedDate"]?.text ?? "", source: index)
+            }
         }
         hasPasskey = part["fido2Credentials"]?.array?.isEmpty == false
     }
@@ -211,22 +241,33 @@ extension ItemContent {
             part.set("passwordRevisionDate", .text(now.vaultText))
         }
         if uris != old.uris {
-            part.set("uris", .array(uris.map {
-                .map([(.text("uri"), .text($0.uri)), (.text("match"), number($0.match))])
+            let list = part["uris"]?.array ?? []
+            part.set("uris", .array(uris.map { entry in
+                let before = old.uris.first { $0.source == entry.source && $0.source != nil }
+                var map = before?.source.map { list[$0] } ?? .map([])
+                if before?.uri != entry.uri { map.set("uri", .text(entry.uri)) }
+                if before == nil || before?.match != entry.match { map.set("match", number(entry.match)) }
+                return map
             }))
         }
         content.set("typeData", part)
         if fields != old.fields {
-            content.set("fields", .array(fields.map {
-                .map([
-                    (.text("name"), value($0.name)), (.text("value"), value($0.value)),
-                    (.text("type"), number($0.kind.rawValue)), (.text("linkedId"), number($0.linkedID)),
-                ])
+            let list = content["fields"]?.array ?? []
+            content.set("fields", .array(fields.map { field in
+                let before = old.fields.first { $0.source == field.source && $0.source != nil }
+                var map = before?.source.map { list[$0] } ?? .map([])
+                if before == nil || before?.name != field.name { map.set("name", value(field.name)) }
+                if before == nil || before?.value != field.value { map.set("value", value(field.value)) }
+                if before?.kind != field.kind { map.set("type", number(field.kind.rawValue)) }
+                if before == nil || before?.linkedID != field.linkedID { map.set("linkedId", number(field.linkedID)) }
+                return map
             }))
         }
         if history != old.history {
+            let list = content["passwordHistory"]?.array ?? []
             content.set("passwordHistory", .array(history.map {
-                .map([(.text("password"), .text($0.password)), (.text("lastUsedDate"), .text($0.lastUsed))])
+                $0.source.map { list[$0] }
+                    ?? .map([(.text("password"), .text($0.password)), (.text("lastUsedDate"), .text($0.lastUsed))])
             }))
         }
         document.set("content", content)

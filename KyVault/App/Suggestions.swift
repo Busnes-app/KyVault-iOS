@@ -2,11 +2,29 @@ import AuthenticationServices
 import VaultKit
 
 /// The logins iOS offers above the keyboard: website and username, never a password. They stay on this phone.
-enum Suggestions {
-    static func update(with vault: Vault) async {
-        guard AppGroup.defaults.bool(forKey: Preference.suggestions) else { return await clear() }
-        let store = ASCredentialIdentityStore.shared
-        guard await store.state().isEnabled else { return }
+/// One change at a time and in the order they were asked for, so nothing comes back after a sign-out cleared them.
+@MainActor enum Suggestions {
+    private static var last: Task<Void, Never>?
+
+    static func update(with vault: Vault) {
+        guard AppGroup.defaults.bool(forKey: Preference.suggestions) else { return clear() }
+        next {
+            let store = ASCredentialIdentityStore.shared
+            guard await store.state().isEnabled else { return }
+            try? await store.replaceCredentialIdentities(identities(vault))
+        }
+    }
+
+    static func clear() { next { try? await ASCredentialIdentityStore.shared.removeAllCredentialIdentities() } }
+
+    private static func next(_ change: @escaping @Sendable () async -> Void) {
+        last = Task.detached { [last] in
+            await last?.value
+            await change()
+        }
+    }
+
+    private nonisolated static func identities(_ vault: Vault) -> [any ASCredentialIdentity] {
         var identities: [any ASCredentialIdentity] = []
         for item in vault.items where item.canAutoFill {
             guard let login = item.content else { continue }
@@ -25,8 +43,6 @@ enum Suggestions {
                 }
             }
         }
-        try? await store.replaceCredentialIdentities(identities)
+        return identities
     }
-
-    static func clear() async { try? await ASCredentialIdentityStore.shared.removeAllCredentialIdentities() }
 }

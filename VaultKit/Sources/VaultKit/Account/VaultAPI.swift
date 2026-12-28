@@ -41,7 +41,12 @@ public actor VaultAPI {
     /// Saves a new item (`id` nil) or a change. The answer is the item as the server keeps it.
     public func saveItem(_ body: Data, id: String?) async throws -> Data {
         guard let id else { return try await call("POST", "/api/ciphers", body).body }
-        return try await call("PUT", "/api/ciphers/\(try Self.checked(id))", body).body
+        let path = "/api/ciphers/\(try Self.checked(id))"
+        // Servers let a save from a version up to a second older pass. This one asks for the very same version.
+        let current = try JSON(parsing: try await call("GET", path).body)["revisionDate"]?.string
+        guard let current, try JSON(parsing: body)["lastKnownRevisionDate"]?.string == current
+        else { throw VaultError.changedElsewhere }
+        return try await call("PUT", path, body).body
     }
 
     /// The folder and the star are the person's own, so they change without the right to edit.
@@ -132,10 +137,17 @@ public actor VaultAPI {
 
     private func freshSession() async throws -> Session {
         guard let old = session.refreshToken else { throw VaultError.signInAgain }
-        let reply = try await transport(Self.form(
+        var request = try Self.form(
             session.server.url("/identity/connect/token"),
             [("grant_type", "refresh_token"), ("client_id", "mobile"), ("refresh_token", old)]
-        ))
+        )
+        request.timeoutInterval = 10
+        let reply: HTTPReply
+        do { reply = try await transport(request) } catch VaultError.unreachable {
+            // The answer may have been lost after the server changed the token. It gives the same answer again for half
+            // a minute, so ask once more now. Later the old token may be refused, which ends the sign-in and erases nothing.
+            reply = try await transport(request)
+        }
         if reply.isSuccess {
             var fresh = session
             try fresh.takeTokens(from: reply.json)

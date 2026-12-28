@@ -129,16 +129,86 @@ private func session(refresh: String? = "old-refresh", expires: Date = .now.addi
         #expect("\(session)" == "Session(redacted)")
     }
 
+    /// After a lost answer the same token is sent once more at once, while the server still repeats its answer.
+    @Test func aLostRefreshAnswerIsAskedForAgain() async throws {
+        let server = FakeServer { request, count in
+            guard request.url!.path() == "/identity/connect/token" else { return HTTPReply(status: 200, body: Data("1".utf8)) }
+            #expect(String(decoding: request.httpBody!, as: UTF8.self).contains("refresh_token=old-refresh"))
+            if count == 1 { throw VaultError.unreachable }
+            return reply(200, .object(["access_token": .string("new"), "expires_in": .int(7200), "refresh_token": .string("next")]))
+        }
+        let saved = Saved()
+        let api = VaultAPI(session: session(expires: .distantPast), transport: server.transport, save: saved.add)
+        #expect(try await api.revision() == 1)
+        #expect(saved.all.map(\.refreshToken) == ["next"])
+
+        let gone = FakeServer { _, _ in throw VaultError.unreachable }
+        let offline = VaultAPI(session: session(expires: .distantPast), transport: gone.transport, save: saved.add)
+        await #expect(throws: VaultError.unreachable) { _ = try await offline.revision() }
+        #expect(gone.requests.count == 2 && saved.all.count == 1)
+    }
+
+    @Test func weakerSettingsThanBeforeGetNothing() async throws {
+        let argon = KDF.argon2id(iterations: 3, memoryMiB: 64, parallelism: 4)
+        let cases: [(before: KDF, now: KDF, salt: String?, passes: Bool)] = [
+            (.pbkdf2(iterations: 600_000), .pbkdf2(iterations: 100_000), nil, false),
+            (.pbkdf2(iterations: 100_000), .pbkdf2(iterations: 100_000), nil, true),
+            (.pbkdf2(iterations: 100_000), .pbkdf2(iterations: 100_000), "a@example.test", true),
+            (.pbkdf2(iterations: 100_000), .pbkdf2(iterations: 100_000), "other", false),
+            (.pbkdf2(iterations: 100_000), .pbkdf2(iterations: 100_001), nil, true),
+            (.pbkdf2(iterations: 600_000), argon, nil, true),
+            (.pbkdf2(iterations: 600_000), .argon2id(iterations: 2, memoryMiB: 15, parallelism: 1), nil, false),
+            (argon, .argon2id(iterations: 6, memoryMiB: 32, parallelism: 4), nil, true),
+            (argon, .argon2id(iterations: 2, memoryMiB: 64, parallelism: 4), nil, false),
+            (argon, .pbkdf2(iterations: 10_000_000), nil, false),
+        ]
+        for (before, now, salt, passes) in cases {
+            let server = FakeServer { request, _ in
+                guard request.url!.path().hasSuffix("prelogin") else { return reply(400) }
+                var answer: JSON = switch now {
+                case .pbkdf2(let iterations): .object(["kdf": .int(0), "kdfIterations": .int(Int64(iterations))])
+                case .argon2id(let iterations, let memory, let parallelism): .object([
+                        "kdf": .int(1), "kdfIterations": .int(Int64(iterations)), "kdfMemory": .int(Int64(memory)),
+                        "kdfParallelism": .int(Int64(parallelism)),
+                    ])
+                }
+                answer["salt"] = .optional(salt)
+                return reply(200, answer)
+            }
+            var earlier = session()
+            earlier.stretching = Stretching(kdf: before, salt: "a@example.test")
+            let phone = PhoneInfo(id: "d", name: "p")
+            let signIn = PasswordSignIn(
+                server: earlier.server, email: "A@example.test", phone: phone, earlier: earlier, transport: server.transport
+            )
+            do { _ = try await signIn.start(password: "x"); Issue.record("Signed in") } catch {
+                #expect((error as? VaultError == .weakerKDF) == !passes, "\(before) \(now)")
+            }
+            #expect(server.requests.count == (passes ? 2 : 1))
+        }
+    }
+
+    @Test func anEditMustKnowTheServersVersion() async throws {
+        let id = UUID().uuidString, body = JSON.object(["lastKnownRevisionDate": .string("2026-12-01T10:00:00.1Z")]).data
+        for (current, passes) in [("2026-12-01T10:00:00.1Z", true), ("2026-12-01T10:00:00.9Z", false), (nil, false)] {
+            let server = FakeServer { _, _ in reply(200, .object(["revisionDate": .optional(current)])) }
+            let api = VaultAPI(session: session(), transport: server.transport, save: { _ in })
+            do { _ = try await api.saveItem(body, id: id); #expect(passes) } catch VaultError.changedElsewhere { #expect(!passes) }
+            #expect(server.requests.map(\.httpMethod) == (passes ? ["GET", "PUT"] : ["GET"]))
+        }
+    }
+
     @Test func offlineCopy() throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let key = try VaultKey(encoded: Data.random(64)), cache = VaultCache(directory: directory)
-        #expect(cache.load(userKey: key) == nil)
+        let key = StoredKey(key: try VaultKey(encoded: Data.random(64))), cache = VaultCache(directory: directory)
+        #expect(try cache.load(key: key) == nil && cache.keyID() == nil)
         let content = VaultCache.Content(sync: Data("secret folder".utf8), revision: 7)
-        try cache.save(content, userKey: key)
-        #expect(cache.load(userKey: key) == content)
-        #expect(try cache.load(userKey: VaultKey(encoded: Data.random(64))) == nil)
+        try cache.save(content, key: key)
+        #expect(try cache.load(key: key) == content && cache.keyID() == key.id)
+        #expect(try cache.load(key: StoredKey(id: key.id, key: VaultKey(encoded: Data.random(64)))) == nil)
+        #expect(cache.load(key: StoredKey(key: key.key)) == nil)
         let file = directory.appending(path: "vault.sealed")
         #expect(try Data(contentsOf: file).range(of: Data("secret folder".utf8)) == nil)
         cache.erase()

@@ -40,8 +40,8 @@ struct SettingsView: View {
         }
         .signOutQuestion($asksToSignOut)
         .task(id: scenePhase) { isAutoFillOn = await ASCredentialIdentityStore.shared.state().isEnabled }
-        .onChange(of: suggestions) { Task { if let vault = model.vault { await Suggestions.update(with: vault) } } }
-        .onChange(of: isAutoFillOn) { Task { if let vault = model.vault { await Suggestions.update(with: vault) } } }
+        .onChange(of: suggestions) { if let vault = model.vault { Suggestions.update(with: vault) } }
+        .onChange(of: isAutoFillOn) { if let vault = model.vault { Suggestions.update(with: vault) } }
     }
 
     private var account: some View {
@@ -182,7 +182,7 @@ private struct AboutView: View {
             }
             .listRowBackground(Color.clear)
             Section {
-                ForEach(["Argon2", "EFF word list", "Space Grotesk"], id: \.self) { name in
+                ForEach(["Argon2", "EFF word list", "Public suffix list", "Space Grotesk"], id: \.self) { name in
                     NavigationLink(name) { LicenceView(name: name) }
                 }
             } header: { Text("Works by others").sectionHeaderStyle() }
@@ -199,6 +199,7 @@ private struct LicenceView: View {
         switch name {
         case "Argon2": Licences.argon2
         case "EFF word list": Licences.wordList
+        case "Public suffix list": Licences.publicSuffixes
         default:
             Bundle.main.url(forResource: "SpaceGrotesk-OFL", withExtension: "txt")
                 .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""

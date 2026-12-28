@@ -61,9 +61,20 @@ enum SealedItem {
         return String(decoding: try JSONEncoder().encode(wire), as: UTF8.self)
     }
 
-    static func isSealed(_ data: String?) -> Bool {
-        guard let data else { return false }
-        return (try? JSONDecoder().decode(Wire.self, from: Data(data.utf8))) != nil
+    /// The newer format of a server's item; nil for the older one. Anything else is a format this app does not know:
+    /// it throws, so that the item is shown as unreadable and never written over.
+    static func text(in cipher: JSON, kind: ItemKind) throws -> String? {
+        var data = cipher["data"] ?? .null
+        if case .string(let text) = data {
+            guard let parsed = try? JSON(parsing: Data(text.utf8)), parsed.isObject, parsed["format_version"] == nil
+            else { return text }
+            data = parsed
+        }
+        // Some servers repeat the older format's fields here.
+        guard data == .null || data.isObject, data["format_version"] == nil,
+              cipher["name"]?.string != nil || cipher[kind.field]?.isObject == true
+        else { throw CryptoError.unsupported }
+        return nil
     }
 
     static func contentKeyBytes(_ wire: Wire, _ itemKey: VaultKey) throws -> Data {

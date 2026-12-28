@@ -9,8 +9,9 @@ struct EditItemView: View {
         var needsCheck = false
     }
 
-    private let id: String?
-    private let original: Draft
+    /// The item as it was when this opened. A sync meanwhile may change it, and then this can't be saved over it.
+    @State private var base: VaultItem?
+    @State private var original: Draft
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -23,19 +24,19 @@ struct EditItemView: View {
     init(kind: ItemKind, folderID: String?) {
         var content = ItemContent(kind: kind)
         if kind == .login { content.uris = [LoginURI()] }
-        self.init(id: nil, Draft(content: content, folderID: folderID))
+        self.init(base: nil, Draft(content: content, folderID: folderID))
     }
 
     init(item: VaultItem) {
-        self.init(id: item.id, Draft(
+        self.init(base: item, Draft(
             content: item.content ?? ItemContent(kind: item.kind), folderID: item.folderID, favorite: item.isFavorite,
             needsCheck: item.needsCheck
         ))
     }
 
-    private init(id: String?, _ draft: Draft) {
-        self.id = id
-        original = draft
+    private init(base: VaultItem?, _ draft: Draft) {
+        _base = State(initialValue: base)
+        _original = State(initialValue: draft)
         _draft = State(initialValue: draft)
     }
 
@@ -69,7 +70,7 @@ struct EditItemView: View {
                     Toggle("Ask for \(Presence.name) again", isOn: $draft.needsCheck)
                 }
             }
-            .navigationTitle(id == nil ? "New \(draft.content.kind.title.lowercased())" : "Edit")
+            .navigationTitle(base == nil ? "New \(draft.content.kind.title.lowercased())" : "Edit")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -91,7 +92,7 @@ struct EditItemView: View {
         .interactiveDismissDisabled(draft != original || isSaving)
         // The app's own alert lies behind this sheet.
         .problemAlert($model.problem)
-        .onAppear { if id == nil { isNaming = true } }
+        .onAppear { if base == nil { isNaming = true } }
     }
 
     private var hasName: Bool { !draft.content.name.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -136,10 +137,10 @@ struct EditItemView: View {
         var content = draft.content
         content.uris.removeAll { $0.uri.trimmingCharacters(in: .whitespaces).isEmpty }
         if await model.save(
-            content, id: id, folderID: draft.folderID, favorite: draft.favorite, needsCheck: draft.needsCheck
+            content, of: base, folderID: draft.folderID, favorite: draft.favorite, needsCheck: draft.needsCheck
         ) {
             dismiss()
-            model.show(id == nil ? "Saved" : "Changes saved")
+            model.show(base == nil ? "Saved" : "Changes saved")
         }
     }
 }

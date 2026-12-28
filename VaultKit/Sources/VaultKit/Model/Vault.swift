@@ -18,6 +18,8 @@ public struct VaultItem: Identifiable, Equatable, Sendable {
     public let attachments: Int
     public let created: Date?
     public let changed: Date?
+    /// The server's own words for `changed`, which a save has to repeat exactly.
+    let revision: String?
 
     public var name: String {
         guard let content else { return "Can't be read" }
@@ -133,7 +135,7 @@ public struct Vault: Sendable {
         guard let id = cipher["id"]?.string, let kind = cipher["type"]?.int.flatMap(ItemKind.init) else { return nil }
         let content = try? { () throws -> ItemContent in
             let key = try itemKey(cipher)
-            if let data = cipher["data"]?.string, SealedItem.isSealed(data) {
+            if let data = try SealedItem.text(in: cipher, kind: kind) {
                 return try ItemContent(document: SealedItem.open(data, itemKey: key), kind: kind)
             }
             return try ItemContent(fields: cipher, kind: kind, key: key)
@@ -148,30 +150,33 @@ public struct Vault: Sendable {
             canSeeSecrets: cipher["viewPassword"]?.bool ?? true,
             canDelete: cipher["permissions"]?["delete"]?.bool ?? canEdit,
             attachments: cipher["attachments"]?.array?.count ?? 0,
-            created: date("creationDate"), changed: date("revisionDate")
+            created: date("creationDate"), changed: date("revisionDate"),
+            revision: cipher["revisionDate"]?.string
         )
     }
 
     // MARK: Writing
 
-    /// The body that saves a new personal item (`id` nil) or a changed one.
+    /// The body that saves a new personal item (`base` nil) or a change to `base`, the item as it was when the person
+    /// began to edit it.
     public func saveRequest(
-        _ edited: ItemContent, id: String?, folderID: String?, favorite: Bool, needsCheck: Bool, now: Date = .now
+        _ edited: ItemContent, of base: VaultItem?, folderID: String?, favorite: Bool, needsCheck: Bool, now: Date = .now
     ) throws -> Data {
         var content = edited
         var body: JSON
-        if let id {
-            guard let cipher = raw[id], let item = items.first(where: { $0.id == id }), let old = item.content,
+        if let base {
+            guard let cipher = raw[base.id], let item = items.first(where: { $0.id == base.id }), let old = item.content,
                   item.canEdit, item.kind == edited.kind
             else { throw CryptoError.unsupported }
+            guard let revision = item.revision, revision == base.revision else { throw VaultError.changedElsewhere }
             content.rememberPassword(of: old, at: now)
             // Only what a save may say. The server refuses or ignores the rest of its own answer.
             let kept = ["type", "key", "organizationId", "name", "notes", "fields", "passwordHistory", "data",
                         "archivedDate", item.kind.field]
             body = .object(Dictionary(uniqueKeysWithValues: kept.compactMap { name in cipher[name].map { (name, $0) } }))
-            body["lastKnownRevisionDate"] = cipher["revisionDate"]
+            body["lastKnownRevisionDate"] = .string(revision)
             let key = try itemKey(cipher)
-            if let data = cipher["data"]?.string, SealedItem.isSealed(data) {
+            if let data = try SealedItem.text(in: cipher, kind: item.kind) {
                 var document = try SealedItem.open(data, itemKey: key)
                 try content.write(into: &document, old: old, now: now)
                 body["data"] = .string(try SealedItem.seal(document, itemKey: key))

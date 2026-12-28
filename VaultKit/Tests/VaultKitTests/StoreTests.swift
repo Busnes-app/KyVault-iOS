@@ -1,0 +1,107 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import VaultKit
+
+/// A keychain made of a dictionary, which can refuse.
+private final class FakeSecrets: PhoneSecrets {
+    struct Content { var session: Session?, keys: [UUID: VaultKey] = [:], refusesSession = false, refusesKey = false }
+    let content = Mutex(Content())
+
+    func saveSession(_ session: Session) throws {
+        try content.withLock { if $0.refusesSession { throw VaultError.storage } else { $0.session = session } }
+    }
+    func addUserKey(_ key: StoredKey) throws {
+        try content.withLock { if $0.refusesKey { throw VaultError.noPasscode } else { $0.keys[key.id] = key.key } }
+    }
+    func removeUserKey(_ id: UUID) { content.withLock { $0.keys[id] = nil } }
+    func erase() { content.withLock { $0.session = nil; $0.keys = [:] } }
+
+    var token: String? { content.withLock { $0.session?.accessToken } }
+    var ids: Set<UUID> { content.withLock { Set($0.keys.keys) } }
+}
+
+@Suite struct StoreTests {
+    private let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    private let secrets = FakeSecrets()
+    private var cache: VaultCache { VaultCache(directory: directory) }
+
+    init() throws { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+
+    private func key() throws -> StoredKey { StoredKey(key: try VaultKey(encoded: Data.random(64))) }
+    private func content(_ text: String) -> VaultCache.Content { .init(sync: Data(text.utf8), revision: 1) }
+    private func session(_ token: String) -> Session {
+        Session(
+            server: ServerAddress(typed: "vault.example.test")!, email: "", userID: nil, deviceID: "d", accessToken: token,
+            expires: .now, refreshToken: nil, isKrotri: false
+        )
+    }
+
+    private func signedIn(_ key: StoredKey) throws -> SignInStore {
+        let store = SignInStore(secrets, cache: cache, isStored: false)
+        try store.activate(session("one"), key: key, content: content("one"), replacing: nil)
+        return store
+    }
+
+    /// What unlocking finds.
+    private var opened: String? {
+        guard let id = try? cache.keyID(), let key = secrets.content.withLock({ $0.keys[id] }) else { return nil }
+        return cache.load(key: StoredKey(id: id, key: key)).map { String(decoding: $0.sync, as: UTF8.self) }
+    }
+
+    @Test func aRepeatedSignInReplacesTheFirst() throws {
+        let first = try key(), second = try key(), old = try signedIn(first)
+        #expect(opened == "one" && secrets.token == "one")
+        let new = SignInStore(secrets, cache: cache, isStored: false)
+        try new.save(session("too early"))
+        #expect(secrets.token == "one")
+        try new.activate(session("two"), key: second, content: content("two"), replacing: old)
+        #expect(opened == "two" && secrets.token == "two" && secrets.ids == [second.id])
+        #expect(throws: VaultError.signInAgain) { try old.save(session("late")) }
+        #expect(throws: VaultError.cancelled) { try old.save(content("late"), key: first) }
+        #expect(opened == "two" && secrets.token == "two")
+    }
+
+    @Test(arguments: ["key", "copy", "session"]) func aFailedRepeatKeepsTheVault(_ failing: String) throws {
+        let first = try key(), old = try signedIn(first)
+        let next = directory.appending(path: "vault.sealed.next")
+        switch failing {
+        case "key": secrets.content.withLock { $0.refusesKey = true }
+        case "copy": try FileManager.default.createDirectory(at: next, withIntermediateDirectories: false)
+        default: secrets.content.withLock { $0.refusesSession = true }
+        }
+        let new = SignInStore(secrets, cache: cache, isStored: false)
+        #expect(throws: VaultError.self) {
+            try new.activate(session("two"), key: key(), content: content("two"), replacing: old)
+        }
+        // The newer copy is fine too once it was written: it belongs to the same person.
+        #expect(opened == (failing == "session" ? "two" : "one") && secrets.token == "one" && secrets.ids.contains(first.id))
+        // The earlier sign-in goes on, with its own key.
+        secrets.content.withLock { $0.refusesKey = false; $0.refusesSession = false }
+        try? FileManager.default.removeItem(at: next)
+        try old.save(session("three"))
+        try old.save(content("three"), key: first)
+        #expect(opened == "three" && secrets.token == "three")
+    }
+
+    @Test func aFailedFirstSignInLeavesNothing() throws {
+        secrets.content.withLock { $0.refusesSession = true }
+        #expect(throws: VaultError.storage) { _ = try signedIn(key()) }
+        #expect(try secrets.ids.isEmpty && secrets.token == nil && cache.keyID() == nil)
+    }
+
+    @Test func nothingIsWrittenAfterASignOut() async throws {
+        for _ in 0..<50 {
+            let key = try key(), store = try signedIn(key), late = content("late"), session = session("late")
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<4 {
+                    group.addTask { try? store.save(late, key: key) }
+                    group.addTask { try? store.save(session) }
+                }
+                group.addTask { store.erase() }
+            }
+            #expect(try secrets.ids.isEmpty && secrets.token == nil && cache.keyID() == nil)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path(percentEncoded: false)).isEmpty)
+    }
+}

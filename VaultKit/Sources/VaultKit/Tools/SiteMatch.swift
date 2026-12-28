@@ -21,9 +21,10 @@ public enum SiteMatch {
         case nil, 0, 1:
             guard let saved = host(entry.uri), port(entry.uri) == port(asked) || entry.match != 1 else { return false }
             if saved == visited { return true }
-            // The host "exactly" is what match 1 means. An address without a dot, or an IP, has nothing below it.
-            return entry.match != 1 && saved.contains(".") && !isIP(saved) && !PublicNames.isShared(saved)
-                && visited.hasSuffix("." + saved)
+            // The host "exactly" is what match 1 means. An IP address has nothing below it, and under a public suffix
+            // such as `co.za` or `github.io` strangers have their own sites.
+            return entry.match != 1 && !isIP(saved) && visited.hasSuffix("." + saved)
+                && saved.split(separator: ".").count > PublicSuffixes.length(of: visited)
         case 2: return asked.hasPrefix(entry.uri) && host(entry.uri) == visited
         case 3: return asked == entry.uri
         // Regular expressions come from the vault and could hang the phone; "never" means never.
@@ -40,18 +41,23 @@ public enum SiteMatch {
     }
 }
 
-/// Names under which strangers get their own sites. A login saved for the bare name must not follow onto them.
-enum PublicNames {
-    private static let second: Set<String> = ["co", "com", "net", "org", "gov", "ac", "edu", "ne", "or", "go"]
-    private static let hosts: Set<String> = [
-        "github.io", "gitlab.io", "pages.dev", "workers.dev", "netlify.app", "vercel.app", "web.app",
-        "firebaseapp.com", "herokuapp.com", "azurewebsites.net", "cloudfront.net", "blogspot.com", "fly.dev",
-        "onrender.com", "amazonaws.com", "myshopify.com", "wordpress.com", "duckdns.org", "ddns.net", "ts.net",
-    ]
+/// The public suffix list: names under which anybody can get a site. `scripts/public-suffixes.swift` renews it.
+enum PublicSuffixes {
+    static let rules: Set<Substring> = {
+        // Part of the package. Without it no login could be offered safely, so a build that lacks it must not run.
+        let url = Bundle.module.url(forResource: "public-suffixes", withExtension: "txt")!
+        return Set(try! String(contentsOf: url, encoding: .utf8).split(separator: "\n").filter { !$0.hasPrefix("//") })
+    }()
 
-    static func isShared(_ host: String) -> Bool {
+    /// How many labels of `host` are its public suffix. An unknown ending counts as one.
+    static func length(of host: String) -> Int {
         let labels = host.split(separator: ".")
-        return hosts.contains(host) || labels.count < 2
-            || (labels.count == 2 && labels[1].count == 2 && second.contains(String(labels[0])))
+        for count in stride(from: labels.count, to: 0, by: -1) {
+            let name = labels.suffix(count).joined(separator: ".")
+            if rules.contains(Substring("!" + name)) { return count - 1 }
+            if rules.contains(Substring(name)) { return count }
+            if count > 1, rules.contains(Substring("*." + labels.suffix(count - 1).joined(separator: "."))) { return count }
+        }
+        return 1
     }
 }

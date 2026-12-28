@@ -14,9 +14,16 @@ public struct Session: Codable, Equatable, Sendable, CustomStringConvertible, Cu
     public var refreshToken: String?
     /// Signed in with a Krotri account, not a master password.
     public let isKrotri: Bool
+    /// How the server had the master password stretched when it last proved to be the right one.
+    public var stretching: Stretching?
 
     public var description: String { "Session(redacted)" }
     public var debugDescription: String { description }
+}
+
+public struct Stretching: Codable, Equatable, Sendable {
+    public let kdf: KDF
+    public let salt: String
 }
 
 /// What a request says about this phone.

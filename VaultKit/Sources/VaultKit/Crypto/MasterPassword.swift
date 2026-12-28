@@ -18,6 +18,18 @@ public enum KDF: Equatable, Sendable, Codable {
         }
     }
 
+    /// Whether passwords are at least as hard to guess as with `old`.
+    func isAsStrong(as old: KDF) -> Bool {
+        switch (old, self) {
+        case (.pbkdf2(let before), .pbkdf2(let now)): now >= before
+        case (.argon2id(let passes, let memory, _), .argon2id(let newPasses, let newMemory, _)):
+            newMemory >= memory && newPasses >= passes || newMemory * newPasses >= memory * passes && newMemory >= 32
+        // Both usual settings, 3 × 64 MiB and 6 × 32 MiB, cost a guesser more than PBKDF2 does.
+        case (.pbkdf2, .argon2id(let passes, let memory, _)): passes * memory >= 192 && memory >= 32
+        case (.argon2id, .pbkdf2): false
+        }
+    }
+
     func derive(_ password: Data, salt: Data) throws -> Data {
         guard isAcceptable else { throw CryptoError.unsupported }
         switch self {

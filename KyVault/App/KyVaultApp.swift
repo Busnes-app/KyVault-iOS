@@ -38,24 +38,27 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
 /// Hides the app in the app switcher. A window of its own, because sheets and alerts lie over the app's.
 @MainActor final class PrivacyCover {
-    private var window: UIWindow?
+    private var windows: [UIWindow] = []
 
     var isShown = false {
         didSet {
             guard isShown != oldValue else { return }
             guard isShown else {
-                window?.isHidden = true
-                return window = nil
+                for window in windows { window.isHidden = true }
+                return windows = []
             }
-            guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
-            let cover = UIWindow(windowScene: scene)
-            cover.windowLevel = .alert + 1
-            cover.isUserInteractionEnabled = false
-            cover.rootViewController = UIHostingController(rootView: CoverView())
-            cover.overrideUserInterfaceStyle = ThemeChoice(defaults: AppGroup.defaults).appearance.interfaceStyle
-            cover.isHidden = false
-            window = cover
+            windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.map(Self.cover)
         }
+    }
+
+    private static func cover(_ scene: UIWindowScene) -> UIWindow {
+        let cover = UIWindow(windowScene: scene)
+        cover.windowLevel = .alert + 1
+        cover.isUserInteractionEnabled = false
+        cover.rootViewController = UIHostingController(rootView: CoverView())
+        cover.overrideUserInterfaceStyle = ThemeChoice(defaults: AppGroup.defaults).appearance.interfaceStyle
+        cover.isHidden = false
+        return cover
     }
 }
 

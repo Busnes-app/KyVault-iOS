@@ -19,6 +19,7 @@ enum Vectors {
         for (index, item) in (vectors["items"]?.array ?? []).enumerated() {
             var cipher = try #require(item["enc"]?["cipher"])
             cipher["id"] = .string("item-\(index)")
+            cipher["revisionDate"] = .string("2026-12-01T10:00:00.123456Z")
             ciphers.append(cipher)
         }
         var profile: JSON = .object(["id": vectors["userId"]!, "email": .string("v@example.test")])
@@ -106,9 +107,10 @@ enum Vectors {
             let vectors = try Vectors.load(name), key = try Vectors.userKey(vectors)
             let vault = try Vectors.vault(name)
             let before = try document(JSON(parsing: Vectors.sync(vectors))["ciphers"]!.array![0], key)
-            var edited = try #require(vault.items.first { $0.id == "item-0" }?.content)
+            let item = try #require(vault.items.first { $0.id == "item-0" })
+            var edited = try #require(item.content)
             edited.notes = "changed"
-            let body = try JSON(parsing: vault.saveRequest(edited, id: "item-0", folderID: nil, favorite: false, needsCheck: false))
+            let body = try JSON(parsing: vault.saveRequest(edited, of: item, folderID: nil, favorite: false, needsCheck: false))
             let after = try document(body, key)
             // Only the notes differ, byte for byte, in the opened document or the encrypted fields.
             switch (before, after) {
@@ -126,6 +128,111 @@ enum Vectors {
         }
     }
 
+    @Test func unknownPartsOfListEntriesSurviveAnEdit() throws {
+        let vectors = try Vectors.load("v1"), key = try Vectors.userKey(vectors)
+        var sync = try JSON(parsing: Vectors.sync(vectors)), ciphers = sync["ciphers"]!.array!
+        var login = ciphers[0]["login"]!
+        func seal(_ text: String) throws -> JSON { .string(try EncString.encrypt(text, key: key)) }
+        ciphers[0]["key"] = nil
+        login = .object([
+            "username": try seal("me"), "password": try seal("p"),
+            "uris": .array([
+                .object(["uri": try seal("https://a.test"), "match": .null, "later": .int(1)]),
+                .object(["uri": try seal("https://b.test"), "match": .int(7), "later": .int(2)]),
+                .object(["uri": try seal("https://c.test"), "match": .null, "later": .int(3)]),
+            ]),
+        ])
+        ciphers[0]["login"] = login
+        ciphers[0]["name"] = try seal("n")
+        ciphers[0]["notes"] = .null
+        ciphers[0]["fields"] = .array([.object(["name": try seal("f"), "value": try seal("v"), "type": .int(9), "later": .int(4)])])
+        ciphers[0]["passwordHistory"] = .array([.object(["password": try seal("o"), "lastUsedDate": .string("x"), "later": .int(5)])])
+        sync["ciphers"] = .array([ciphers[0]])
+        let vault = try Vault(sync: sync.data, userKey: key), item = vault.items[0]
+        var edited = try #require(item.content)
+        edited["password"] = "new"
+        edited.uris.remove(at: 0)
+        edited.uris.swapAt(0, 1)
+        edited.uris[1].uri = "https://bb.test"
+        edited.fields[0].value = "w"
+        let body = try JSON(parsing: vault.saveRequest(edited, of: item, folderID: nil, favorite: false, needsCheck: false))
+        let uris = try #require(body["login"]?["uris"]?.array), before = login["uris"]!.array!
+        #expect(uris.count == 2 && uris[0] == before[2])
+        #expect(uris[1]["later"] == .int(2) && uris[1]["match"] == .int(7) && uris[1]["uri"] != before[1]["uri"])
+        #expect(body["fields"]?.array?.first?["later"] == .int(4) && body["fields"]?.array?.first?["type"] == .int(9))
+        #expect(body["passwordHistory"]?.array?.count == 2 && body["passwordHistory"]?.array?.last?["later"] == .int(5))
+    }
+
+    @Test func unknownPartsOfSealedListEntriesSurviveAnEdit() throws {
+        func entry(_ pairs: [(String, CBOR)]) -> CBOR { .map(pairs.map { (.text($0.0), $0.1) }) }
+        var document = ItemContent.emptyDocument(.login)
+        var content = document["content"]!, part = content["typeData"]!
+        part.set("uris", .array([
+            entry([("uri", .text("a")), ("later", .int(1))]), entry([("uri", .text("b")), ("later", .int(2))]),
+        ]))
+        content.set("typeData", part)
+        content.set("fields", .array([entry([("name", .text("f")), ("type", .int(9)), ("later", .int(3))])]))
+        document.set("content", content)
+        let old = try ItemContent(document: document, kind: .login)
+        var edited = old
+        edited.uris.removeFirst()
+        edited.uris[0].match = 3
+        edited.fields[0].name = "g"
+        try edited.write(into: &document, old: old, now: .now)
+        let after = document["content"]!
+        #expect(after["typeData"]!["uris"] == .array([entry([("uri", .text("b")), ("later", .int(2)), ("match", .int(3))])]))
+        #expect(after["fields"] == .array([entry([("name", .text("g")), ("type", .int(9)), ("later", .int(3))])]))
+    }
+
+    /// A format from the future is neither shown as an older one nor written over.
+    @Test func unknownFormatsAreLeftAlone() throws {
+        for name in ["v1", "v2"] {
+            let vectors = try Vectors.load(name), key = try Vectors.userKey(vectors)
+            let sync = try JSON(parsing: Vectors.sync(vectors)), cipher = sync["ciphers"]!.array![0]
+            func read(_ data: JSON?, bare: Bool = false) throws -> VaultItem {
+                var changed = cipher, answer = sync
+                changed["data"] = data
+                if bare { changed["name"] = nil; changed["login"] = nil }
+                answer["ciphers"] = .array([changed])
+                return try Vault(sync: answer.data, userKey: key).items[0]
+            }
+            let future = JSON.object(["format_version": .int(2), "blob": .string("x")])
+            for data in [.string(String(decoding: future.data, as: UTF8.self)), future, .string("new"), .string(""), .int(1), .array([])] {
+                let item = try read(data)
+                #expect(item.content == nil, "\(name) \(data)")
+            }
+            #expect(try read(nil, bare: true).content == nil)
+            #expect(try read(.object(["name": .string("x")]), bare: true).content == nil)
+        }
+        // What some servers put beside the older format.
+        let vectors = try Vectors.load("v1")
+        var sync = try JSON(parsing: Vectors.sync(vectors)), cipher = sync["ciphers"]!.array![0]
+        for data in [JSON.object(["Name": .string("x")]), .string("{\"Name\":\"x\"}"), .null] {
+            cipher["data"] = data
+            sync["ciphers"] = .array([cipher])
+            let vault = try Vault(sync: sync.data, userKey: Vectors.userKey(vectors)), item = vault.items[0]
+            let content = try #require(item.content)
+            let body = try JSON(parsing: vault.saveRequest(content, of: item, folderID: nil, favorite: false, needsCheck: false))
+            #expect(body["data"] == nil && body["name"] == cipher["name"])
+        }
+    }
+
+    @Test(arguments: ["v1", "v2"]) func anEditOfAnotherVersionIsRefused(_ name: String) throws {
+        var vault = try Vectors.vault(name)
+        let item = try #require(vault.items.first { $0.id == "item-0" }), content = try #require(item.content)
+        var cipher = try JSON(parsing: Vectors.sync(Vectors.load(name)))["ciphers"]!.array![0]
+        cipher["revisionDate"] = .string("2026-12-01T10:00:00.123457Z")
+        _ = try vault.replace(with: cipher.data)
+        #expect(throws: VaultError.changedElsewhere) {
+            try vault.saveRequest(content, of: item, folderID: nil, favorite: false, needsCheck: false)
+        }
+        cipher["revisionDate"] = nil
+        let undated = try vault.replace(with: cipher.data)
+        #expect(throws: VaultError.changedElsewhere) {
+            try vault.saveRequest(content, of: undated, folderID: nil, favorite: false, needsCheck: false)
+        }
+    }
+
     /// With `INTEROP_OUT` set, writes what the app would send, so that other software can try to open it.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["INTEROP_OUT"] != nil)) func writeInteropFile() throws {
         var out: JSON = .object([:])
@@ -137,7 +244,7 @@ enum Vectors {
                 content.name += " edited"
                 content.notes = "Notes ü"
                 if item.kind == .login { content["password"] = "changed"; content.uris.append(LoginURI(uri: "https://new.test")) }
-                saved.append(try JSON(parsing: vault.saveRequest(content, id: item.id, folderID: nil, favorite: true, needsCheck: true)))
+                saved.append(try JSON(parsing: vault.saveRequest(content, of: item, folderID: nil, favorite: true, needsCheck: true)))
             }
             for kind in ItemKind.allCases {
                 var content = ItemContent(kind: kind)
@@ -145,7 +252,7 @@ enum Vectors {
                 for field in kind.fields { content[field.id] = "value of \(field.id)" }
                 content.fields = [CustomField(name: "a", value: "b", kind: .hidden)]
                 if kind == .login { content.uris = [LoginURI(uri: "https://a.test", match: 3)] }
-                saved.append(try JSON(parsing: vault.saveRequest(content, id: nil, folderID: nil, favorite: false, needsCheck: false)))
+                saved.append(try JSON(parsing: vault.saveRequest(content, of: nil, folderID: nil, favorite: false, needsCheck: false)))
             }
             out[name] = .array(saved)
         }
@@ -176,8 +283,10 @@ enum Vectors {
     }
 
     private func save(_ content: ItemContent, _ id: String?, in vault: inout Vault) throws -> ItemContent {
-        var body = try JSON(parsing: vault.saveRequest(content, id: id, folderID: nil, favorite: false, needsCheck: false))
+        let item = id.flatMap { id in vault.items.first { $0.id == id } }
+        var body = try JSON(parsing: vault.saveRequest(content, of: item, folderID: nil, favorite: false, needsCheck: false))
         body["id"] = .string(id ?? "new")
+        body["revisionDate"] = .string("2026-12-02T10:00:00.5Z")
         return try #require(try vault.replace(with: body.data).content)
     }
 }

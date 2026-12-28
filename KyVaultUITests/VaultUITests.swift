@@ -126,6 +126,43 @@ final class VaultUITests: XCTestCase {
         XCTAssert(app.staticTexts["Fern Mail"].waitForExistence(timeout: 30))
     }
 
+    /// The server ends the session: the vault stays readable, and signing in again brings the sync back.
+    /// `VAULT_END` is an address on the test server's host that ends every session of the account.
+    func testSignInAgain() async throws {
+        let address = try XCTUnwrap(environment["VAULT_END"].flatMap(URL.init(string:)))
+        signIn()
+        var end = URLRequest(url: address)
+        end.httpMethod = "POST"
+        let (_, answer) = try await URLSession.shared.data(for: end)
+        XCTAssertEqual((answer as? HTTPURLResponse)?.statusCode, 200)
+
+        tab("Settings").tap()
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Sync now'")).firstMatch.tap()
+        XCTAssert(app.alerts.firstMatch.waitForExistence(timeout: 30))
+        app.alerts.buttons.firstMatch.tap()
+        tab("Vault").tap()
+        XCTAssert(app.staticTexts["Fern Mail"].waitForExistence(timeout: 5))
+        restartAndUnlock()
+
+        let again = app.staticTexts["Sign in again to sync"]
+        XCTAssert(again.waitForExistence(timeout: 30))
+        picture("sign-in-again")
+        again.tap()
+        let password = app.secureTextFields["Master password"]
+        XCTAssert(password.waitForExistence(timeout: 5))
+        password.typeText("wrong\n")
+        XCTAssert(app.alerts.firstMatch.waitForExistence(timeout: 30))
+        app.alerts.buttons["OK"].tap()
+        password.tap()
+        password.typeText(XCUIKeyboardKey.delete.rawValue + environment["VAULT_PASSWORD"]!)
+        app.buttons["Sign in"].firstMatch.tap()
+        XCTAssert(password.waitForNonExistence(timeout: 30))
+        XCTAssert(again.waitForNonExistence(timeout: 10))
+        // The new key and the new copy are the ones on this phone now.
+        restartAndUnlock()
+        XCTAssertFalse(again.waitForExistence(timeout: 5))
+    }
+
     /// The bar is at the bottom on iPhone and at the top on iPad.
     private func tab(_ name: String) -> XCUIElement {
         let bar = app.tabBars.buttons[name]

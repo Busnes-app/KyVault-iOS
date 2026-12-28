@@ -30,7 +30,8 @@ xcodebuild -project KyVault.xcodeproj -scheme KyVault -destination 'platform=iOS
 
 The user interface tests walk through the app against a test server. They are skipped unless `TEST_RUNNER_VAULT_SERVER`,
 `TEST_RUNNER_VAULT_EMAIL` and `TEST_RUNNER_VAULT_PASSWORD` name one. `scripts/render-icons.swift` draws the app icons and
-`scripts/theme-colorsets.py` writes the theme colours.
+`scripts/theme-colorsets.py` writes the theme colours. `scripts/public-suffixes.swift` renews the list of names under which
+anybody can get a site, which keeps a login from being offered to strangers.
 
 ## Not there yet
 
@@ -43,7 +44,7 @@ The user interface tests walk through the app against a test server. They are sk
 ## Where the code comes from
 
 The app was written from the public description of the protocol and from what the server accepts. It contains no code from
-Bitwarden's apps or SDK, and changes must keep it that way. Argon2 and the word list are under their own licences, shown
+Bitwarden's apps or SDK, and changes must keep it that way. Argon2, the word list and the public suffix list are under their own licences, shown
 in the app under *About*.
 
 Krotri, built on Ky Technologies.

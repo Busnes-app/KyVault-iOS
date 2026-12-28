@@ -322,4 +322,11 @@ eff-large-wordlist.txt is the EFF large wordlist for passphrases (words only, di
 Copyright Electronic Frontier Foundation, https://www.eff.org/dice, licensed under CC BY 4.0:
 https://creativecommons.org/licenses/by/4.0/
 """#
+
+    public static let publicSuffixes = #"""
+The app contains the public suffix list, https://publicsuffix.org/list/, with comments removed and names in ASCII form.
+
+This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+"""#
 }

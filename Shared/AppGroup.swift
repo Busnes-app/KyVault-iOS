@@ -58,15 +58,19 @@ enum Presence {
 
 /// The vault as this phone has it, opened with the person's say-so.
 enum OfflineVault {
-    static func key(_ context: LAContext) async throws -> VaultKey? {
+    static func key(_ context: LAContext) async throws -> StoredKey? {
         // Only the keychain uses the context while this waits, and it may do so from any thread.
         nonisolated(unsafe) let context = context
-        return try await Task.detached { try AppGroup.keychain.userKey(context) }.value
+        return try await Task.detached {
+            guard let id = try AppGroup.cache?.keyID() else { return nil }
+            return try AppGroup.keychain.userKey(id, context).map { StoredKey(id: id, key: $0) }
+        }.value
     }
 
-    static func open(_ key: VaultKey) async -> (vault: Vault, content: VaultCache.Content)? {
+    static func open(_ key: StoredKey) async -> (vault: Vault, content: VaultCache.Content)? {
         await Task.detached {
-            guard let content = AppGroup.cache?.load(userKey: key), let vault = try? Vault(sync: content.sync, userKey: key)
+            guard let content = AppGroup.cache?.load(key: key),
+                  let vault = try? Vault(sync: content.sync, userKey: key.key)
             else { return nil }
             return (vault, content)
         }.value

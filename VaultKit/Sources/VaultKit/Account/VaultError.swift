@@ -18,6 +18,9 @@ public enum VaultError: Error, Equatable {
     /// Two answers agree that this phone or its person was removed. The only case that erases the vault here.
     case deviceRemoved
     case weakKDF
+    /// The server asks for less than at the sign-in before.
+    case weakerKDF
+    case changedElsewhere
     case noKeyring
     case otherAccount
     case unfinished
@@ -42,6 +45,14 @@ extension VaultError: LocalizedError {
         case .weakKDF: """
             This account protects its master password with settings this app does not accept. Raise them in the web \
             vault under Settings, Security, Keys, then try again.
+            """
+        case .weakerKDF: """
+            The server now protects your master password with other, weaker settings than before, so nothing was sent to it. \
+            If you changed them yourself, sign out here and sign in again.
+            """
+        case .changedElsewhere: """
+            This item was changed somewhere else, so your changes were not saved. Close it, look at the new version and \
+            edit that.
             """
         case .noKeyring: "Open your vault in a browser once to set it up, then sign in here again."
         case .otherAccount: "The server answered for another account. Sign out and sign in again."

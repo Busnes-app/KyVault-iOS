@@ -48,7 +48,7 @@ struct VaultListView: View {
         let favorites = search.isEmpty && scope != .trash ? shown.filter(\.isFavorite) : []
         NavigationStack {
             ThemedList {
-                if model.needsSignIn { signInAgain }
+                if model.needsSignIn { Section { signInAgain } }
                 if kinds.count > 1 { chips(kinds) }
                 if !favorites.isEmpty {
                     Section { rows(favorites) } header: { Text("Favourites").sectionHeaderStyle() }

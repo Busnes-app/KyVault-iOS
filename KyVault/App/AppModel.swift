@@ -22,10 +22,10 @@ final class AppModel {
     /// Shown for a moment at the bottom.
     private(set) var toast: String?
 
-    @ObservationIgnored private var key: VaultKey?
+    @ObservationIgnored private var key: StoredKey?
     @ObservationIgnored private var revision: Int64?
     @ObservationIgnored private var api: VaultAPI?
-    @ObservationIgnored private var keeper: SessionKeeper?
+    @ObservationIgnored private var keeper: SignInStore?
     /// Changes with every lock and sign-out, so that late answers find nothing to change.
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var syncAgain = false
@@ -43,7 +43,11 @@ final class AppModel {
         guard phase == .starting, UIApplication.shared.isProtectedDataAvailable else { return }
         clearEarlierInstallation()
         do {
-            guard let session = try AppGroup.keychain.session() else { return phase = .signedOut }
+            guard let session = try AppGroup.keychain.session() else {
+                // In case the app ended before it could do this at the sign-out.
+                Suggestions.clear()
+                return phase = .signedOut
+            }
             use(session)
             phase = .locked
         } catch { problem = message(error) }
@@ -60,10 +64,10 @@ final class AppModel {
     }
 
     private func use(_ session: Session) {
-        let keeper = SessionKeeper(AppGroup.keychain, isStored: true)
+        let keeper = SignInStore(AppGroup.keychain, cache: AppGroup.cache, isStored: true)
         self.keeper = keeper
         account = session
-        api = VaultAPI(session: session, transport: transport, save: keeper.save)
+        api = VaultAPI(session: session, transport: transport) { try keeper.save($0) }
     }
 
     func unlock() async {
@@ -84,7 +88,7 @@ final class AppModel {
                 Task { await sync() }
             } else {
                 guard let (vault, content) = try await fetch(key), mine == generation else { return }
-                try AppGroup.cache?.save(content, userKey: key)
+                try keeper?.save(content, key: key)
                 open(vault, key: key, content: content)
             }
         } catch VaultError.cancelled {
@@ -99,13 +103,13 @@ final class AppModel {
         }
     }
 
-    private func open(_ vault: Vault, key: VaultKey, content: VaultCache.Content) {
+    private func open(_ vault: Vault, key: StoredKey, content: VaultCache.Content) {
         self.vault = vault
         self.key = key
         revision = content.revision
         lastSync = content.date
         phase = .open
-        Task { await Suggestions.update(with: vault) }
+        Suggestions.update(with: vault)
     }
 
     func lock(byHand: Bool = false) {
@@ -148,26 +152,17 @@ final class AppModel {
     func finishSignIn(_ signedIn: (session: Session, key: VaultKey)) async throws {
         guard Presence.phoneHasPasscode else { throw VaultError.noPasscode }
         let mine = generation
-        let keeper = SessionKeeper(AppGroup.keychain, isStored: false)
-        let api = VaultAPI(session: signedIn.session, transport: transport, save: keeper.save)
-        let revision = try await api.revision(), data = try await api.sync(), key = signedIn.key
-        let vault = try await Task.detached { try Vault(sync: data, userKey: key) }.value
+        let keeper = SignInStore(AppGroup.keychain, cache: AppGroup.cache, isStored: false)
+        let api = VaultAPI(session: signedIn.session, transport: transport) { try keeper.save($0) }
+        let revision = try await api.revision(), data = try await api.sync(), key = StoredKey(key: signedIn.key)
+        let vault = try await Task.detached { try Vault(sync: data, userKey: key.key) }.value
         try await api.claim(userID: vault.userID, email: vault.email)
         if let known = account?.userID, known != vault.userID { throw VaultError.otherAccount }
         guard mine == generation else { throw VaultError.cancelled }
 
         let content = VaultCache.Content(sync: data, revision: revision)
         let session = await api.session
-        self.keeper?.close()
-        do {
-            try AppGroup.keychain.saveUserKey(key)
-            guard let cache = AppGroup.cache else { throw VaultError.storage }
-            try cache.save(content, userKey: key)
-            try keeper.activate(session)
-        } catch {
-            erase(nil)
-            throw error
-        }
+        try keeper.activate(session, key: key, content: content, replacing: self.keeper)
         self.api = api
         self.keeper = keeper
         account = session
@@ -180,9 +175,7 @@ final class AppModel {
     func signOut() { erase(nil) }
 
     private func erase(_ reason: String?) {
-        keeper?.close()
-        AppGroup.keychain.erase()
-        AppGroup.cache?.erase()
+        keeper?.erase()
         generation += 1
         forget()
         api = nil
@@ -192,24 +185,24 @@ final class AppModel {
         needsSignIn = false
         phase = .signedOut
         problem = reason
-        Task { await Suggestions.clear() }
+        Suggestions.clear()
     }
 
     // MARK: Syncing
 
-    private func fetch(_ key: VaultKey) async throws -> (Vault, VaultCache.Content)? {
+    private func fetch(_ key: StoredKey) async throws -> (Vault, VaultCache.Content)? {
         guard let api else { return nil }
         // Asked first: a change made during the sync then brings another one.
         let revision = try await api.revision()
         let data = try await api.sync()
-        let vault = try await Task.detached { try Vault(sync: data, userKey: key) }.value
+        let vault = try await Task.detached { try Vault(sync: data, userKey: key.key) }.value
         try await api.claim(userID: vault.userID, email: vault.email)
         return (vault, VaultCache.Content(sync: data, revision: revision))
     }
 
     /// `asked`: the person wants to know how it went.
     func sync(asked: Bool = false, force: Bool = false) async {
-        guard phase == .open, let key, let api else { return }
+        guard phase == .open, let key, let api, let keeper else { return }
         guard !isSyncing else { return syncAgain = syncAgain || force }
         let mine = generation
         isSyncing = true
@@ -228,9 +221,9 @@ final class AppModel {
                 self.vault = vault
                 revision = content.revision
                 lastSync = content.date
-                try await Task.detached { try AppGroup.cache?.save(content, userKey: key) }.value
+                try await Task.detached { try keeper.save(content, key: key) }.value
                 guard mine == generation else { return }
-                Task { await Suggestions.update(with: vault) }
+                Suggestions.update(with: vault)
             } while syncAgain
             needsSignIn = false
         } catch {
@@ -245,6 +238,9 @@ final class AppModel {
         case .signInAgain:
             needsSignIn = true
             if tell { problem = message(error) }
+        case .changedElsewhere:
+            problem = message(error)
+            Task { await sync(force: true) }
         default: if tell { problem = message(error) }
         }
     }
@@ -274,11 +270,12 @@ final class AppModel {
         }
     }
 
-    func save(_ content: ItemContent, id: String?, folderID: String?, favorite: Bool, needsCheck: Bool) async -> Bool {
+    /// `base`: the item as it was when the person began to edit it.
+    func save(_ content: ItemContent, of base: VaultItem?, folderID: String?, favorite: Bool, needsCheck: Bool) async -> Bool {
         await change { api in
             guard let vault else { return nil }
-            let body = try vault.saveRequest(content, id: id, folderID: folderID, favorite: favorite, needsCheck: needsCheck)
-            return try await api.saveItem(body, id: id)
+            let body = try vault.saveRequest(content, of: base, folderID: folderID, favorite: favorite, needsCheck: needsCheck)
+            return try await api.saveItem(body, id: base?.id)
         }
     }
 

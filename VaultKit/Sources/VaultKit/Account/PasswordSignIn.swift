@@ -7,11 +7,17 @@ public actor PasswordSignIn {
     private let email: String
     private let phone: PhoneInfo
     private let transport: Transport
-    private var master: MasterKey?
+    private let known: Stretching?
+    private var master: (key: MasterKey, stretching: Stretching)?
 
-    public init(server: ServerAddress, email: String, phone: PhoneInfo, transport: @escaping Transport) {
+    /// `earlier`: the sign-in this one renews.
+    public init(
+        server: ServerAddress, email: String, phone: PhoneInfo, earlier: Session? = nil, transport: @escaping Transport
+    ) {
+        let email = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.server = server
-        self.email = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.email = email
+        known = earlier.flatMap { $0.server == server && $0.email.lowercased() == email ? $0.stretching : nil }
         self.phone = phone
         self.transport = transport
     }
@@ -20,14 +26,17 @@ public actor PasswordSignIn {
     public func start(password: String) async throws -> (Session, VaultKey) {
         let (kdf, salt) = try await prelogin()
         guard kdf.isAcceptable else { throw VaultError.weakKDF }
-        master = try MasterKey(password: password, email: salt ?? email, kdf: kdf)
+        let stretching = Stretching(kdf: kdf, salt: salt ?? email)
+        // Checked before anything made from the password leaves the phone: weaker settings would make it easy to guess.
+        if let known, stretching.salt != known.salt || !kdf.isAsStrong(as: known.kdf) { throw VaultError.weakerKDF }
+        master = (try MasterKey(password: password, email: stretching.salt, kdf: kdf), stretching)
         return try await finish(nil)
     }
 
     public func finish(_ factor: (way: SecondFactor, code: String)?) async throws -> (Session, VaultKey) {
         guard let master else { throw VaultError.unfinished }
         var fields = [
-            ("grant_type", "password"), ("username", email), ("password", try master.loginHash()),
+            ("grant_type", "password"), ("username", email), ("password", try master.key.loginHash()),
             ("scope", "api offline_access"), ("client_id", "mobile"), ("device_identifier", phone.id),
             ("device_name", phone.name), ("device_type", String(VaultAPI.deviceType)),
         ]
@@ -50,7 +59,9 @@ public actor PasswordSignIn {
             refreshToken: nil, isKrotri: false
         )
         try session.takeTokens(from: answer)
-        return (session, try master.openUserKey(sealed))
+        let key = try master.key.openUserKey(sealed)
+        session.stretching = master.stretching
+        return (session, key)
     }
 
     /// Has the server send a code by email.
@@ -59,7 +70,7 @@ public actor PasswordSignIn {
         var request = VaultAPI.request("POST", try server.url("/api/two-factor/send-email-login"))
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = JSON.object([
-            "email": .string(email), "masterPasswordHash": .string(try master.loginHash()),
+            "email": .string(email), "masterPasswordHash": .string(try master.key.loginHash()),
             "deviceIdentifier": .string(phone.id),
         ]).data
         let reply = try await transport(request)
