@@ -23,6 +23,8 @@ public enum VaultError: Error, Equatable {
     case changedElsewhere
     case noKeyring
     case otherAccount
+    /// The server's vault is encrypted with another key than this phone holds.
+    case otherKey
     case unfinished
     case noPasscode
     case cancelled
@@ -56,6 +58,10 @@ extension VaultError: LocalizedError {
             """
         case .noKeyring: "Open your vault in a browser once to set it up, then sign in here again."
         case .otherAccount: "The server answered for another account. Sign out and sign in again."
+        case .otherKey: """
+            The vault on the server is encrypted with another key, so the copy on this phone was left as it was. Sign in \
+            again to get the new key.
+            """
         case .unfinished: "Sign-in didn't finish. Try again."
         case .noPasscode: "Set a passcode for this phone in Settings first. It protects your vault."
         case .cancelled: "Cancelled."

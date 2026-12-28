@@ -47,6 +47,7 @@ import Testing
 
     private enum Trick: CaseIterable {
         case none, otherState, otherNonce, otherPerson, otherVersion, otherAuthorizeHost, duplicateParameter, noKey, noKeyButDelivered
+        case shortLivedToken
     }
 
     private final class Box: @unchecked Sendable { var start: JSON = .null; var pk = "" }
@@ -78,7 +79,11 @@ import Testing
                 #expect(KeyringAttempt.challenge(body["code_verifier"]!.string!) == box.start["code_challenge"]?.string)
                 return reply(200, .object(["code": .string("vault-code"), "state": body["state"]!]))
             case "/identity/connect/token":
-                return reply(200, .object(["access_token": .string("t"), "expires_in": .int(7200), "refresh_token": .string("r")]))
+                let isFirst = String(decoding: request.httpBody ?? Data(), as: UTF8.self).contains("authorization_code")
+                return reply(200, .object([
+                    "access_token": .string("t"), "expires_in": .int(isFirst && trick == .shortLivedToken ? 1 : 7200),
+                    "refresh_token": .string(isFirst ? "r" : "r2"),
+                ]))
             case "/api/tenancy/keyring/binding":
                 return reply(200, binding("alice", trick == .otherNonce ? "n2" : "n1"))
             case "/api/tenancy/keyring":
@@ -125,7 +130,12 @@ import Testing
         #expect(session.isKrotri && session.refreshToken == "r" && session.server.origin == "https://vault.staging.krotri.app")
     }
 
-    @Test(arguments: Trick.allCases.filter { $0 != .none })
+    /// Tokens renewed on the way are the ones that count.
+    @Test func keepsTheNewestTokens() async throws {
+        #expect(try await signIn(.shortLivedToken).0.refreshToken == "r2")
+    }
+
+    @Test(arguments: Trick.allCases.filter { $0 != .none && $0 != .shortLivedToken })
     private func refusesWhatIsNotItsOwn(_ trick: Trick) async {
         await #expect(throws: (any Error).self) { _ = try await signIn(trick) }
     }

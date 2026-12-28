@@ -148,7 +148,7 @@ extension ItemContent {
         }
         if uris != old.uris {
             let list = part["uris"]?.array ?? []
-            part["uris"] = uris.isEmpty ? .null : .array(try uris.map { entry in
+            let sealed = try uris.map { entry in
                 let before = old.uris.first { $0.source == entry.source && $0.source != nil }
                 var json = before?.source.map { list[$0] } ?? .object([:])
                 if before == nil || before?.match != entry.match { json["match"] = number(entry.match) }
@@ -157,7 +157,8 @@ extension ItemContent {
                     json["uriChecksum"] = try seal(Data(SHA256.hash(data: Data(entry.uri.utf8))).base64EncodedString())
                 }
                 return json
-            })
+            } + Self.unread(list, old.uris.map(\.source))
+            part["uris"] = sealed.isEmpty ? .null : .array(sealed)
         }
         // Servers add this copy of the first address for old clients.
         if kind == .login { part["uri"] = nil }
@@ -179,8 +180,13 @@ extension ItemContent {
             raw["passwordHistory"] = .array(try history.map {
                 try $0.source.map { list[$0] }
                     ?? .object(["password": try seal($0.password), "lastUsedDate": .string($0.lastUsed)])
-            })
+            } + Self.unread(list, old.history.map(\.source)))
         }
+    }
+
+    /// Entries of a list this app could not show. They stay when the list is saved.
+    private static func unread<Entry>(_ list: [Entry], _ shown: [Int?]) -> [Entry] {
+        list.indices.filter { !shown.contains($0) }.map { list[$0] }
     }
 
     /// One name differs between the formats.
@@ -248,7 +254,7 @@ extension ItemContent {
                 if before?.uri != entry.uri { map.set("uri", .text(entry.uri)) }
                 if before == nil || before?.match != entry.match { map.set("match", number(entry.match)) }
                 return map
-            }))
+            } + Self.unread(list, old.uris.map(\.source))))
         }
         content.set("typeData", part)
         if fields != old.fields {
@@ -268,7 +274,7 @@ extension ItemContent {
             content.set("passwordHistory", .array(history.map {
                 $0.source.map { list[$0] }
                     ?? .map([(.text("password"), .text($0.password)), (.text("lastUsedDate"), .text($0.lastUsed))])
-            }))
+            } + Self.unread(list, old.history.map(\.source))))
         }
         document.set("content", content)
     }

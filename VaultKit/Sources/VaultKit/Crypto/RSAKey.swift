@@ -19,7 +19,7 @@ struct RSAKey {
     func open(_ sealed: String) throws -> Data {
         let parts = sealed.split(separator: ".", maxSplits: 1)
         guard parts.count == 2, parts[0] == "4" || parts[0] == "6",
-              let body = Data(base64Encoded: String(parts[1].split(separator: "|")[0]))
+              let first = parts[1].split(separator: "|").first, let body = Data(base64Encoded: String(first))
         else { throw CryptoError.unsupported }
         guard let plain = SecKeyCreateDecryptedData(key, .rsaEncryptionOAEPSHA1, body as CFData, nil)
         else { throw CryptoError.wrongKey }

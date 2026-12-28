@@ -7,11 +7,14 @@ import Testing
 private final class FakeSecrets: PhoneSecrets {
     struct Content { var session: Session?, keys: [UUID: VaultKey] = [:], refusesSession = false, refusesKey = false }
     let content = Mutex(Content())
+    /// Runs before each write, to look at what lies on the phone if the app ends there.
+    let beforeKey = Mutex<(@Sendable () -> Void)?>(nil)
 
     func saveSession(_ session: Session) throws {
         try content.withLock { if $0.refusesSession { throw VaultError.storage } else { $0.session = session } }
     }
     func addUserKey(_ key: StoredKey) throws {
+        beforeKey.withLock { $0 }?()
         try content.withLock { if $0.refusesKey { throw VaultError.noPasscode } else { $0.keys[key.id] = key.key } }
     }
     func removeUserKey(_ id: UUID) { content.withLock { $0.keys[id] = nil } }
@@ -88,6 +91,14 @@ private final class FakeSecrets: PhoneSecrets {
         secrets.content.withLock { $0.refusesSession = true }
         #expect(throws: VaultError.storage) { _ = try signedIn(key()) }
         #expect(try secrets.ids.isEmpty && secrets.token == nil && cache.keyID() == nil)
+    }
+
+    /// No key and no copy may lie on the phone while the app doesn't know of an account: AutoFill would open them.
+    @Test func aFirstSignInBeginsWithTheSession() throws {
+        let secrets = secrets, seen = Mutex<String?>(nil)
+        secrets.beforeKey.withLock { $0 = { seen.withLock { $0 = secrets.token } } }
+        _ = try signedIn(key())
+        #expect(seen.withLock { $0 } == "one")
     }
 
     @Test func nothingIsWrittenAfterASignOut() async throws {

@@ -58,31 +58,34 @@ public final class SignInStore: Sendable {
         _ session: Session, key: StoredKey, content: VaultCache.Content, replacing old: SignInStore?
     ) throws {
         guard let old else {
-            do { return try take(session, key, content) } catch {
+            do { return try take(session, key, content, isFirst: true) } catch {
                 erase()
                 throw error
             }
         }
         try old.state.withLock { state in
             guard case .active = state else { throw VaultError.cancelled }
-            try take(session, key, content)
+            try take(session, key, content, isFirst: false)
             state = .closed
         }
     }
 
     /// The offline copy names the key that opens it. Replacing that one file therefore moves this phone from the old
     /// key and copy to the new ones in a single step, and both keys exist until everything is saved.
-    private func take(_ session: Session, _ key: StoredKey, _ content: VaultCache.Content) throws {
+    /// A first sign-in begins with the session: should the app end here, no copy lies on the phone without an account,
+    /// and an account without a copy asks for a new sign-in.
+    private func take(_ session: Session, _ key: StoredKey, _ content: VaultCache.Content, isFirst: Bool) throws {
         try state.withLock { state in
             guard case .pending = state else { throw VaultError.cancelled }
             guard let cache else { throw VaultError.storage }
             let previous = try cache.keyID()
+            if isFirst { try secrets.saveSession(session) }
             try secrets.addUserKey(key)
             do { try cache.save(content, key: key) } catch {
                 secrets.removeUserKey(key.id)
                 throw error
             }
-            try secrets.saveSession(session)
+            if !isFirst { try secrets.saveSession(session) }
             if let previous { secrets.removeUserKey(previous) }
             state = .active
         }

@@ -71,10 +71,13 @@ public struct Vault: Sendable {
     private var organizationKeys: [String: VaultKey] = [:]
     private var raw: [String: JSON] = [:]
 
-    public init(sync: Data, userKey: VaultKey) throws {
+    /// `isNew`: this comes from the server and is about to replace the copy on this phone. It is refused when most of it
+    /// is encrypted with another key, so that a readable copy never gives way to one nobody can read here.
+    public init(sync: Data, userKey: VaultKey, isNew: Bool = false) throws {
         let answer = try JSON(parsing: sync)
         guard let profile = answer["profile"], let id = profile["id"]?.string, let ciphers = answer["ciphers"]?.array
         else { throw CryptoError.malformed }
+        if isNew, !Self.fits(userKey, ciphers: ciphers, folders: answer["folders"]?.array ?? []) { throw VaultError.otherKey }
         userID = id
         email = profile["email"]?.string ?? ""
         self.userKey = userKey
@@ -100,6 +103,17 @@ public struct Vault: Sendable {
             raw[item.id] = cipher
         }
         sort()
+    }
+
+    /// Asks only what the user key itself encrypts, so a format this app does not know says nothing about the key. Single
+    /// damaged entries are no reason to refuse the rest.
+    private static func fits(_ userKey: VaultKey, ciphers: [JSON], folders: [JSON]) -> Bool {
+        let own = ciphers.filter { $0["organizationId"]?.string == nil }.compactMap { cipher in
+            [cipher["key"], cipher["name"]].compactMap { $0?.string }.first { !$0.isEmpty }
+        }
+        let sealed = own + folders.compactMap { $0["name"]?.string }.filter { !$0.isEmpty }
+        let opened = sealed.count { (try? EncString.decrypt($0, key: userKey)) != nil }
+        return opened * 2 >= sealed.count
     }
 
     /// Takes over the server's answer to a change, without a full sync.

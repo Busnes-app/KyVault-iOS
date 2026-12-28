@@ -44,7 +44,9 @@ final class AppModel {
         clearEarlierInstallation()
         do {
             guard let session = try AppGroup.keychain.session() else {
-                // In case the app ended before it could do this at the sign-out.
+                // In case the app ended in the middle of a sign-in or sign-out.
+                AppGroup.keychain.erase()
+                AppGroup.cache?.erase()
                 Suggestions.clear()
                 return phase = .signedOut
             }
@@ -98,7 +100,7 @@ final class AppModel {
         } catch {
             guard mine == generation else { return }
             // Without the copy on this phone, signing in is the only way on.
-            if error as? VaultError == .signInAgain { needsSignIn = true }
+            if [.signInAgain, .otherKey].contains(error as? VaultError) { needsSignIn = true }
             problem = message(error)
         }
     }
@@ -155,7 +157,7 @@ final class AppModel {
         let keeper = SignInStore(AppGroup.keychain, cache: AppGroup.cache, isStored: false)
         let api = VaultAPI(session: signedIn.session, transport: transport) { try keeper.save($0) }
         let revision = try await api.revision(), data = try await api.sync(), key = StoredKey(key: signedIn.key)
-        let vault = try await Task.detached { try Vault(sync: data, userKey: key.key) }.value
+        let vault = try await Task.detached { try Vault(sync: data, userKey: key.key, isNew: true) }.value
         try await api.claim(userID: vault.userID, email: vault.email)
         if let known = account?.userID, known != vault.userID { throw VaultError.otherAccount }
         guard mine == generation else { throw VaultError.cancelled }
@@ -195,7 +197,7 @@ final class AppModel {
         // Asked first: a change made during the sync then brings another one.
         let revision = try await api.revision()
         let data = try await api.sync()
-        let vault = try await Task.detached { try Vault(sync: data, userKey: key.key) }.value
+        let vault = try await Task.detached { try Vault(sync: data, userKey: key.key, isNew: true) }.value
         try await api.claim(userID: vault.userID, email: vault.email)
         return (vault, VaultCache.Content(sync: data, revision: revision))
     }
@@ -235,7 +237,7 @@ final class AppModel {
     private func failed(_ error: any Error, tell: Bool) {
         switch error as? VaultError {
         case .deviceRemoved: erase(message(error))
-        case .signInAgain:
+        case .signInAgain, .otherKey:
             needsSignIn = true
             if tell { problem = message(error) }
         case .changedElsewhere:

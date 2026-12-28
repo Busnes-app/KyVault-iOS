@@ -65,7 +65,8 @@ public actor KrotriSignIn {
         guard stored["keyVersion"]?.int == Int(sealed.keyVersion), let wrapped = stored["keyringUserKey"]?.string
         else { throw VaultError.noKeyring }
         let key = try KeyringHandoff.openUserKey(wrapped, subkey: subkey, binding: binding, keyVersion: sealed.keyVersion)
-        return (session, key)
+        // Not `session`: the calls above may have renewed the tokens.
+        return (await api.session, key)
     }
 
     private func post(_ path: String, _ body: JSON) async throws -> JSON {

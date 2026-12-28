@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 public struct HTTPReply: Sendable {
     public let status: Int
@@ -25,11 +26,13 @@ public struct HTTPReply: Sendable {
 public typealias Transport = @Sendable (URLRequest) async throws -> HTTPReply
 
 /// No cookies, no cache, no redirects: a redirect could carry a sign-in to another server.
-public final class HTTPClient: NSObject, URLSessionTaskDelegate, Sendable {
-    private static let maxBody = 100 * 1024 * 1024
+public final class HTTPClient: Sendable {
     private let session: URLSession
+    private let maxBody: Int
 
-    public override init() {
+    public convenience init() { self.init(maxBody: 100 * 1024 * 1024, protocols: nil) }
+
+    init(maxBody: Int, protocols: [AnyClass]?) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 120
@@ -38,20 +41,60 @@ public final class HTTPClient: NSObject, URLSessionTaskDelegate, Sendable {
         configuration.httpShouldSetCookies = false
         configuration.urlCache = nil
         configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
+        if let protocols { configuration.protocolClasses = protocols }
         session = URLSession(configuration: configuration)
-        super.init()
+        self.maxBody = maxBody
     }
+
+    deinit { session.finishTasksAndInvalidate() }
 
     public func send(_ request: URLRequest) async throws -> HTTPReply {
-        guard let (body, response) = try? await session.data(for: request, delegate: self),
-              let http = response as? HTTPURLResponse
-        else { throw VaultError.unreachable }
-        guard body.count <= Self.maxBody else { throw VaultError.refused("The vault is too large for this app.") }
-        return HTTPReply(status: http.statusCode, body: body)
+        let task = session.dataTask(with: request)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                task.delegate = Answer(maxBody: maxBody, continuation)
+                task.resume()
+            }
+        } onCancel: { task.cancel() }
+    }
+}
+
+/// One answer as it comes in. It is given up as soon as it is too large, before it can fill the memory.
+private final class Answer: NSObject, URLSessionDataDelegate, Sendable {
+    private struct State { var body = Data(), isTooLarge = false }
+
+    private let maxBody: Int
+    private let continuation: CheckedContinuation<HTTPReply, any Error>
+    private let state = Mutex(State())
+
+    init(maxBody: Int, _ continuation: CheckedContinuation<HTTPReply, any Error>) {
+        self.maxBody = maxBody
+        self.continuation = continuation
     }
 
-    public func urlSession(
+    func urlSession(
         _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest
     ) async -> URLRequest? { nil }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let isTooLarge = state.withLock { state in
+            if state.body.count + data.count > maxBody { state = State(isTooLarge: true) }
+            if !state.isTooLarge { state.body.append(data) }
+            return state.isTooLarge
+        }
+        if isTooLarge { dataTask.cancel() }
+    }
+
+    /// The last call of every task.
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        let (body, isTooLarge) = state.withLock { ($0.body, $0.isTooLarge) }
+        if isTooLarge {
+            continuation.resume(throwing: VaultError.refused("The vault is too large for this app."))
+        } else if error == nil, let http = task.response as? HTTPURLResponse {
+            continuation.resume(returning: HTTPReply(status: http.statusCode, body: body))
+        } else {
+            continuation.resume(throwing: VaultError.unreachable)
+        }
+    }
 }
