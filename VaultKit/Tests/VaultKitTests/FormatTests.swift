@@ -244,6 +244,11 @@ enum Vectors {
         answer["profile"] = profile
         _ = try Vault(sync: answer.data, userKey: key, isNew: true)
         #expect(throws: VaultError.otherKey) { try Vault(sync: answer.data, userKey: other, isNew: true) }
+        // It does not make up for an item under another key.
+        let foreign = try JSON(parsing: Vectors.sync(Vectors.load(name == "v1" ? "v2" : "v1")))["ciphers"]!.array![0]
+        answer["ciphers"] = .array([foreign])
+        #expect(throws: VaultError.otherKey) { try Vault(sync: answer.data, userKey: key, isNew: true) }
+        answer["ciphers"] = .array([])
         // An empty vault without one fits every key.
         profile["privateKey"] = nil
         answer["profile"] = profile

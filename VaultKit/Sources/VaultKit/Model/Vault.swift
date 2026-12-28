@@ -108,13 +108,14 @@ public struct Vault: Sendable {
     }
 
     /// Asks only what the user key itself encrypts, so a format this app does not know says nothing about the key. Single
-    /// damaged entries are no reason to refuse the rest. The private key opens everything shared by an organization, and may
-    /// be the only sign in a vault without own items.
+    /// damaged entries are no reason to refuse the rest. The private key opens everything shared by an organization; it
+    /// decides only in a vault without own items and folders, and never outvotes them.
     private static func fits(_ userKey: VaultKey, privateKey: String?, ciphers: [JSON], folders: [JSON]) -> Bool {
         let own = ciphers.filter { $0["organizationId"]?.string == nil }.compactMap { cipher in
             [cipher["key"], cipher["name"]].compactMap { $0?.string }.first { !$0.isEmpty }
         }
-        let sealed = (own + folders.compactMap { $0["name"]?.string } + [privateKey].compactMap { $0 }).filter { !$0.isEmpty }
+        var sealed = (own + folders.compactMap { $0["name"]?.string }).filter { !$0.isEmpty }
+        if sealed.isEmpty { sealed = [privateKey].compactMap { $0 }.filter { !$0.isEmpty } }
         let opened = sealed.count { (try? EncString.decrypt($0, key: userKey)) != nil }
         return opened * 2 >= sealed.count
     }
