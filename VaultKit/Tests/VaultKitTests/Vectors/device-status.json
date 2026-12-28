@@ -1,0 +1,262 @@
+{
+  "about": "Why a phone can't refresh (MULTI_TENANCY.md). An app erases its data only when BOTH requests, sent with the same refresh token, answer exactly as in the case 'revoked'. Every other answer, also one not listed here, keeps the data. The body of a 503 or 429 and of a successful refresh is not part of this contract.",
+  "requests": {
+    "refresh": {
+      "method": "POST",
+      "path": "/identity/connect/token",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "body": "grant_type=refresh_token&client_id=mobile&refresh_token={refresh_token}"
+    },
+    "device_status": {
+      "method": "POST",
+      "path": "/api/tenancy/device-status",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"refresh_token\":\"{refresh_token}\"}"
+    }
+  },
+  "cases": [
+    {
+      "name": "live",
+      "when": "the phone is signed in",
+      "refresh": {
+        "status": 200
+      },
+      "device_status": {
+        "status": 204
+      },
+      "erase": false
+    },
+    {
+      "name": "revoked",
+      "when": "the organisation's final deletion has begun, or the person was removed, disabled or lost this app",
+      "refresh": {
+        "status": 400,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "device_revoked"
+        }
+      },
+      "device_status": {
+        "status": 401,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "device_revoked"
+        }
+      },
+      "erase": true
+    },
+    {
+      "name": "suspended",
+      "when": "the organisation is suspended, for example unpaid",
+      "refresh": {
+        "status": 400,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "org_not_active"
+        }
+      },
+      "device_status": {
+        "status": 401,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "org_not_active"
+        }
+      },
+      "erase": false
+    },
+    {
+      "name": "app_off",
+      "when": "the organisation has this app turned off",
+      "refresh": {
+        "status": 400,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "org_not_active"
+        }
+      },
+      "device_status": {
+        "status": 401,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "org_not_active"
+        }
+      },
+      "erase": false
+    },
+    {
+      "name": "scheduled",
+      "when": "the organisation is scheduled for deletion",
+      "refresh": {
+        "status": 400,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "org_not_active"
+        }
+      },
+      "device_status": {
+        "status": 401,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "org_not_active"
+        }
+      },
+      "erase": false
+    },
+    {
+      "name": "deletion_due",
+      "when": "the organisation is deleted but its final deletion here has not begun",
+      "refresh": {
+        "status": 400,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "org_not_active"
+        }
+      },
+      "device_status": {
+        "status": 401,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "org_not_active"
+        }
+      },
+      "erase": false
+    },
+    {
+      "name": "signed_out",
+      "when": "the person ended every session",
+      "refresh": {
+        "status": 400,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "signed_out"
+        }
+      },
+      "device_status": {
+        "status": 401,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "signed_out"
+        }
+      },
+      "erase": false
+    },
+    {
+      "name": "session_expired",
+      "when": "the session is over its age limit",
+      "refresh": {
+        "status": 400,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "session_expired"
+        }
+      },
+      "device_status": {
+        "status": 401,
+        "body": {
+          "error": "invalid_grant",
+          "ky_error": "session_expired"
+        }
+      },
+      "erase": false
+    },
+    {
+      "name": "wrong",
+      "when": "a token this server did not sign",
+      "refresh": {
+        "status": 400,
+        "body": {
+          "error": "invalid_grant"
+        }
+      },
+      "device_status": {
+        "status": 401,
+        "body": {
+          "error": "invalid_grant"
+        }
+      },
+      "erase": false
+    },
+    {
+      "name": "unknown",
+      "when": "a token this server signed and has no record of",
+      "refresh": {
+        "status": 400,
+        "body": {
+          "error": "invalid_grant"
+        }
+      },
+      "device_status": {
+        "status": 401,
+        "body": {
+          "error": "invalid_grant"
+        }
+      },
+      "erase": false
+    },
+    {
+      "name": "unreadable",
+      "when": "the server can't read its records or is not sure",
+      "refresh": {
+        "status": 503,
+        "headers": {
+          "Retry-After": "5"
+        }
+      },
+      "device_status": {
+        "status": 503,
+        "headers": {
+          "Retry-After": "5"
+        }
+      },
+      "erase": false
+    }
+  ],
+  "device_status_only": [
+    {
+      "name": "too_many",
+      "when": "more requests than allowed for this phone, or for this address without a token signed here",
+      "device_status": {
+        "status": 429,
+        "headers": {
+          "Retry-After": "60"
+        }
+      },
+      "erase": false
+    },
+    {
+      "name": "malformed",
+      "when": "no refresh_token in the body",
+      "device_status": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request"
+        }
+      },
+      "erase": false
+    }
+  ],
+  "disagreeing": [
+    {
+      "name": "only_refresh_says_revoked",
+      "refresh": "revoked",
+      "device_status": "unreadable",
+      "erase": false
+    },
+    {
+      "name": "plain_confirmation",
+      "refresh": "revoked",
+      "device_status": "unknown",
+      "erase": false
+    },
+    {
+      "name": "only_status_says_revoked",
+      "refresh": "unknown",
+      "device_status": "revoked",
+      "erase": false
+    }
+  ]
+}

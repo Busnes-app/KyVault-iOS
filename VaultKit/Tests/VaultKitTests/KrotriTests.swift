@@ -1,0 +1,132 @@
+import CryptoKit
+import Foundation
+import Testing
+@testable import VaultKit
+
+@Suite struct KrotriTests {
+    private let vectors: JSON
+
+    init() throws {
+        let url = Bundle.module.url(forResource: "keyring-handoff", withExtension: "json", subdirectory: "Vectors")!
+        vectors = try JSON(parsing: Data(contentsOf: url))
+    }
+
+    private func bytes(_ hex: String) -> Data {
+        Data(stride(from: 0, to: hex.count, by: 2).map { offset in
+            let start = hex.index(hex.startIndex, offsetBy: offset)
+            return UInt8(hex[start..<hex.index(start, offsetBy: 2)], radix: 16)!
+        })
+    }
+
+    @Test func transcripts() throws {
+        for entry in try #require(vectors["canonical_transcripts"]?.array) {
+            let fields = try #require(entry["parts"]?.array).map { part in
+                part.string.map(KeyringHandoff.Field.text) ?? .number(UInt32(part.int!))
+            }
+            #expect(KeyringHandoff.transcript(fields) == bytes(entry["expected_utf8_hex"]!.string!), "\(entry["name"]!.string!)")
+        }
+    }
+
+    @Test func sealedKeys() throws {
+        for entry in try #require(vectors["handoff_xwing"]?.array) {
+            var named = entry["binding"]!
+            named["delivered"] = .bool(true)
+            let binding = try JSONDecoder().decode(KeyringBinding.self, from: named.data)
+            func open(_ name: String) throws -> Data {
+                try KeyringHandoff.open(.init(
+                    packet: Data(base64URL: entry[name]!.string!)!, keyVersion: UInt32(entry["key_version"]!.int!),
+                    ringVersion: entry["keyring_version"]!.string!
+                ), binding: binding, seed: Data(base64URL: entry["seed"]!.string!)!)
+            }
+            #expect(try open("sealed").base64URL == entry["subkey"]!.string!)
+            #expect(throws: CryptoError.self) { try open("tampered_sealed") }
+        }
+    }
+
+    // MARK: The whole sign-in, against a server and a sign-in page made here
+
+    private enum Trick: CaseIterable {
+        case none, otherState, otherNonce, otherPerson, otherVersion, otherAuthorizeHost, duplicateParameter, noKey, noKeyButDelivered
+    }
+
+    private final class Box: @unchecked Sendable { var start: JSON = .null; var pk = "" }
+
+    private func signIn(_ trick: Trick) async throws -> (Session, VaultKey, VaultKey) {
+        let vault = HostedVault.staging, userKey = try VaultKey(encoded: Data.random(64)), subkey = try Data.random(32), box = Box()
+        let ring = "26142ca4-a93c-4dc3-b314-dad35b7fb82f"
+        @Sendable func binding(_ user: String, _ nonce: String) -> JSON {
+            .object([
+                "handoff_expected": .bool(true), "issuer": .string(vault.issuer), "org_id": .string("org-1"),
+                "user_id": .string(user), "client_id": .string("kyvault-client"), "redirect_uri": .string(vault.redirectURI),
+                "code": .string("krotri-code"), "nonce": .string(nonce), "keyring_pk": .string(box.pk),
+                "delivered": .bool(trick != .noKey),
+            ])
+        }
+        let server = FakeServer { request, _ in
+            let body = request.httpBody.flatMap { try? JSON(parsing: $0) } ?? .null
+            switch request.url!.path() {
+            case "/identity/connect/native/start":
+                box.start = body
+                box.pk = body["keyring_pk"]!.string!
+                let issuer = trick == .otherAuthorizeHost ? "https://id.example.test" : vault.issuer
+                var address = "\(issuer)/oauth/authorize?response_type=code&client_id=kyvault-client&nonce=n1"
+                address += "&redirect_uri=" + vault.redirectURI.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+                address += "&state=\(body["state"]!.string!)&code_challenge=\(body["code_challenge"]!.string!)"
+                address += "&code_challenge_method=S256&keyring_pk=\(box.pk)"
+                return reply(200, .object(["authorize_url": .string(address), "redirect_uri": .string(vault.redirectURI)]))
+            case "/identity/connect/native/exchange":
+                #expect(KeyringAttempt.challenge(body["code_verifier"]!.string!) == box.start["code_challenge"]?.string)
+                return reply(200, .object(["code": .string("vault-code"), "state": body["state"]!]))
+            case "/identity/connect/token":
+                return reply(200, .object(["access_token": .string("t"), "expires_in": .int(7200), "refresh_token": .string("r")]))
+            case "/api/tenancy/keyring/binding":
+                return reply(200, binding("alice", trick == .otherNonce ? "n2" : "n1"))
+            case "/api/tenancy/keyring":
+                let own = try JSONDecoder().decode(KeyringBinding.self, from: binding("alice", "n1").data)
+                let info = KeyringHandoff.wrapInfo(own, 3)
+                let sealed = try AES.GCM.seal(userKey.encoded, using: KeyringHandoff.wrapKey(subkey, info), authenticating: info)
+                return reply(200, .object([
+                    "keyVersion": .int(3), "hasMasterPassword": .bool(false),
+                    "keyringUserKey": .string((Data([1, 0, 0, 0, 3]) + sealed.combined!).base64EncodedString()),
+                ]))
+            default: return reply(404)
+            }
+        }
+        let (session, key) = try await KrotriSignIn(
+            vault: vault, phone: PhoneInfo(id: "d", name: "iPhone"), transport: server.transport
+        ).signIn { page in
+            #expect(page.host() == "id.staging.krotri.app")
+            let state = trick == .otherState ? "other" : box.start["state"]!.string!
+            var back = "\(vault.redirectURI)?code=krotri-code&state=\(state)"
+            if trick == .duplicateParameter { back += "&code=other" }
+            if trick == .noKey || trick == .noKeyButDelivered { return URL(string: back)! }
+            let version: UInt32 = trick == .otherVersion ? 2 : 3
+            let named = try JSONDecoder().decode(
+                KeyringBinding.self, from: binding(trick == .otherPerson ? "mallory" : "alice", "n1").data
+            )
+            let transcript = KeyringHandoff.transcript([
+                .text("ky-keyring/1"), .text("handoff-xwing/2"), .text(named.issuer), .text(named.orgID), .text(named.userID),
+                .text(ring), .text(named.clientID), .number(version), .text(named.code), .text(named.redirectURI),
+                .text(named.keyringPK), .text(named.nonce),
+            ])
+            var sender = try HPKE.Sender(
+                recipientKey: XWingMLKEM768X25519.PublicKey(rawRepresentation: Data(base64URL: box.pk)!),
+                ciphersuite: .XWingMLKEM768X25519_SHA256_AES_GCM_256, info: Data("kyidentity/keyring-handoff/2\0".utf8) + transcript
+            )
+            let packet = Data([1]) + sender.encapsulatedKey + (try sender.seal(subkey, authenticating: transcript))
+            return URL(string: back + "#kh=\(packet.base64URL)&kh_pk=xwing:1&kh_kv=\(version)&kh_rv=\(ring)")!
+        }
+        return (session, key, userKey)
+    }
+
+    @Test func signsIn() async throws {
+        let (session, key, expected) = try await signIn(.none)
+        #expect(key.encoded == expected.encoded)
+        #expect(session.isKrotri && session.refreshToken == "r" && session.server.origin == "https://vault.staging.krotri.app")
+    }
+
+    @Test(arguments: Trick.allCases.filter { $0 != .none })
+    private func refusesWhatIsNotItsOwn(_ trick: Trick) async {
+        await #expect(throws: (any Error).self) { _ = try await signIn(trick) }
+    }
+}

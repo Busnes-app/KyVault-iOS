@@ -1,0 +1,54 @@
+import Foundation
+
+public enum SecondFactor: Int, Sendable, CaseIterable, Identifiable {
+    case authenticator = 0, email = 1, yubiKey = 3
+
+    public var id: Int { rawValue }
+}
+
+public enum VaultError: Error, Equatable {
+    case unreachable
+    case busy
+    case notAVault
+    /// The server's own words.
+    case refused(String)
+    /// The server wants a code. Empty: only ways this app does not have.
+    case secondFactor([SecondFactor])
+    case signInAgain
+    /// Two answers agree that this phone or its person was removed. The only case that erases the vault here.
+    case deviceRemoved
+    case weakKDF
+    case noKeyring
+    case otherAccount
+    case unfinished
+    case noPasscode
+    case cancelled
+    case storage
+}
+
+extension VaultError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .unreachable: "Could not reach the server. Check your connection and try again."
+        case .busy: "The server is busy. Try again in a moment."
+        case .notAVault: "There is no vault server at this address. Check the address and try again."
+        case .refused(let text): text
+        case .secondFactor(let ways):
+            ways.isEmpty
+                ? "This account uses a second step this app can't do yet. Add an authenticator app or email code in the web vault."
+                : "Enter your verification code."
+        case .signInAgain: "Your sign-in has ended. Sign in again to sync. Your vault stays on this phone."
+        case .deviceRemoved: "This phone was removed from the account, so its copy of the vault was erased."
+        case .weakKDF: """
+            This account protects its master password with settings this app does not accept. Raise them in the web \
+            vault under Settings, Security, Keys, then try again.
+            """
+        case .noKeyring: "Open your vault in a browser once to set it up, then sign in here again."
+        case .otherAccount: "The server answered for another account. Sign out and sign in again."
+        case .unfinished: "Sign-in didn't finish. Try again."
+        case .noPasscode: "Set a passcode for this phone in Settings first. It protects your vault."
+        case .cancelled: "Cancelled."
+        case .storage: "The vault could not be saved on this phone. Check the free space and try again."
+        }
+    }
+}

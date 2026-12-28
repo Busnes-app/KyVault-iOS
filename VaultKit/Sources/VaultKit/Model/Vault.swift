@@ -1,0 +1,208 @@
+import Foundation
+
+public struct VaultItem: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let kind: ItemKind
+    /// Nil when this phone holds no key for it or does not know its format.
+    public let content: ItemContent?
+    public let organizationID: String?
+    public let folderID: String?
+    public let isFavorite: Bool
+    /// The person asked to be checked again before its secrets are shown.
+    public let needsCheck: Bool
+    public let isDeleted: Bool
+    public let isArchived: Bool
+    public let canEdit: Bool
+    public let canSeeSecrets: Bool
+    public let canDelete: Bool
+    public let attachments: Int
+    public let created: Date?
+    public let changed: Date?
+
+    public var name: String {
+        guard let content else { return "Can't be read" }
+        return content.name.isEmpty ? "No name" : content.name
+    }
+
+    public var subtitle: String {
+        guard let content else { return "Open it in the web vault" }
+        switch kind {
+        case .login: return content.username
+        case .card:
+            let last = content["number"].filter(\.isNumber).suffix(4)
+            return [content["brand"], last.count == 4 ? "•••• \(last)" : ""].filter { !$0.isEmpty }.joined(separator: " ")
+        case .identity:
+            return [content["firstName"], content["lastName"]].filter { !$0.isEmpty }.joined(separator: " ")
+        case .bankAccount: return content["bankName"]
+        case .sshKey: return content["fingerprint"]
+        case .secureNote: return "Secure note"
+        case .driversLicense, .passport: return content["issuingCountry"]
+        }
+    }
+
+    public func matches(_ search: String) -> Bool {
+        guard let content else { return false }
+        return ([content.name, subtitle, content.notes] + content.uris.map(\.uri))
+            .contains { $0.localizedStandardContains(search) }
+    }
+}
+
+public struct VaultFolder: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+}
+
+public struct VaultOrganization: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+}
+
+/// The opened vault: a server's answer to `/api/sync` and the keys that read it. Lives in memory only.
+public struct Vault: Sendable {
+    public let userID: String
+    public let email: String
+    public private(set) var items: [VaultItem] = []
+    public private(set) var folders: [VaultFolder] = []
+    public private(set) var organizations: [VaultOrganization] = []
+
+    private let userKey: VaultKey
+    private var organizationKeys: [String: VaultKey] = [:]
+    private var raw: [String: JSON] = [:]
+
+    public init(sync: Data, userKey: VaultKey) throws {
+        let answer = try JSON(parsing: sync)
+        guard let profile = answer["profile"], let id = profile["id"]?.string, let ciphers = answer["ciphers"]?.array
+        else { throw CryptoError.malformed }
+        userID = id
+        email = profile["email"]?.string ?? ""
+        self.userKey = userKey
+
+        let memberships = profile["organizations"]?.array ?? []
+        let wrapped = profile["accountKeys"]?["publicKeyEncryptionKeyPair"]?["wrappedPrivateKey"]?.string
+            ?? profile["privateKey"]?.string
+        if !memberships.isEmpty, let wrapped, let rsa = try? RSAKey(pkcs8: EncString.decrypt(wrapped, key: userKey)) {
+            for organization in memberships {
+                guard let id = organization["id"]?.string, let sealed = organization["key"]?.string,
+                      let key = try? VaultKey(encoded: rsa.open(sealed)) else { continue }
+                organizationKeys[id] = key
+                organizations.append(VaultOrganization(id: id, name: organization["name"]?.string ?? "Organisation"))
+            }
+        }
+        folders = (answer["folders"]?.array ?? []).compactMap { folder in
+            guard let id = folder["id"]?.string, let sealed = folder["name"]?.string else { return nil }
+            return VaultFolder(id: id, name: (try? EncString.decryptText(sealed, key: userKey)) ?? "Can't be read")
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        for cipher in ciphers {
+            guard let item = read(cipher) else { continue }
+            items.append(item)
+            raw[item.id] = cipher
+        }
+        sort()
+    }
+
+    /// Takes over the server's answer to a change, without a full sync.
+    public mutating func replace(with answer: Data) throws -> VaultItem {
+        let cipher = try JSON(parsing: answer)
+        guard let item = read(cipher) else { throw CryptoError.malformed }
+        items.removeAll { $0.id == item.id }
+        items.append(item)
+        raw[item.id] = cipher
+        sort()
+        return item
+    }
+
+    private mutating func sort() {
+        items.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    // MARK: Reading
+
+    private func ownerKey(_ organizationID: String?) throws -> VaultKey {
+        guard let organizationID else { return userKey }
+        guard let key = organizationKeys[organizationID] else { throw CryptoError.wrongKey }
+        return key
+    }
+
+    private func itemKey(_ cipher: JSON) throws -> VaultKey {
+        let owner = try ownerKey(cipher["organizationId"]?.string)
+        guard let sealed = cipher["key"]?.string, !sealed.isEmpty else { return owner }
+        return try VaultKey(encoded: EncString.decrypt(sealed, key: owner))
+    }
+
+    private func read(_ cipher: JSON) -> VaultItem? {
+        guard let id = cipher["id"]?.string, let kind = cipher["type"]?.int.flatMap(ItemKind.init) else { return nil }
+        let content = try? { () throws -> ItemContent in
+            let key = try itemKey(cipher)
+            if let data = cipher["data"]?.string, SealedItem.isSealed(data) {
+                return try ItemContent(document: SealedItem.open(data, itemKey: key), kind: kind)
+            }
+            return try ItemContent(fields: cipher, kind: kind, key: key)
+        }()
+        let canEdit = cipher["edit"]?.bool ?? true
+        func date(_ name: String) -> Date? { cipher[name]?.string.flatMap { Date(vaultDate: $0) } }
+        return VaultItem(
+            id: id, kind: kind, content: content, organizationID: cipher["organizationId"]?.string,
+            folderID: cipher["folderId"]?.string, isFavorite: cipher["favorite"]?.bool ?? false,
+            needsCheck: cipher["reprompt"]?.int == 1, isDeleted: cipher["deletedDate"]?.string != nil,
+            isArchived: cipher["archivedDate"]?.string != nil, canEdit: canEdit,
+            canSeeSecrets: cipher["viewPassword"]?.bool ?? true,
+            canDelete: cipher["permissions"]?["delete"]?.bool ?? canEdit,
+            attachments: cipher["attachments"]?.array?.count ?? 0,
+            created: date("creationDate"), changed: date("revisionDate")
+        )
+    }
+
+    // MARK: Writing
+
+    /// The body that saves a new personal item (`id` nil) or a changed one.
+    public func saveRequest(
+        _ edited: ItemContent, id: String?, folderID: String?, favorite: Bool, needsCheck: Bool, now: Date = .now
+    ) throws -> Data {
+        var content = edited
+        var body: JSON
+        if let id {
+            guard let cipher = raw[id], let item = items.first(where: { $0.id == id }), let old = item.content,
+                  item.canEdit, item.kind == edited.kind
+            else { throw CryptoError.unsupported }
+            content.rememberPassword(of: old, at: now)
+            // Only what a save may say. The server refuses or ignores the rest of its own answer.
+            let kept = ["type", "key", "organizationId", "name", "notes", "fields", "passwordHistory", "data",
+                        "archivedDate", item.kind.field]
+            body = .object(Dictionary(uniqueKeysWithValues: kept.compactMap { name in cipher[name].map { (name, $0) } }))
+            body["lastKnownRevisionDate"] = cipher["revisionDate"]
+            let key = try itemKey(cipher)
+            if let data = cipher["data"]?.string, SealedItem.isSealed(data) {
+                var document = try SealedItem.open(data, itemKey: key)
+                try content.write(into: &document, old: old, now: now)
+                body["data"] = .string(try SealedItem.seal(document, itemKey: key))
+            } else {
+                body["data"] = nil
+                try content.write(into: &body, old: old, key: key, now: now)
+            }
+        } else {
+            let old = ItemContent(kind: edited.kind)
+            content.history = []
+            body = .object(["type": .int(Int64(edited.kind.rawValue)), "organizationId": .null])
+            if case .cose = userKey {
+                let key = try VaultKey.newItemKey()
+                var document = ItemContent.emptyDocument(edited.kind)
+                try content.write(into: &document, old: old, now: now)
+                body["name"] = .null
+                body["key"] = .string(try EncString.encrypt(key.encoded, content: .legacyKey, key: userKey))
+                body["data"] = .string(try SealedItem.seal(document, itemKey: key))
+            } else {
+                try content.write(into: &body, old: old, key: userKey, now: now)
+            }
+        }
+        body["folderId"] = .optional(folderID)
+        body["favorite"] = .bool(favorite)
+        body["reprompt"] = .int(needsCheck ? 1 : 0)
+        body["encryptedFor"] = .string(userID)
+        if body["organizationId"]?.string == nil, let keyID = userKey.id { body["encryptedByKeyId"] = .string(keyID) }
+        return body.data
+    }
+
+    public func folderRequest(_ name: String) throws -> Data {
+        JSON.object(["name": .string(try EncString.encrypt(name, key: userKey))]).data
+    }
+}

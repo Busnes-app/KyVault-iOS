@@ -1,0 +1,326 @@
+import SwiftUI
+import UIKit
+import VaultKit
+
+/// The state of the app: who is signed in, and the vault while it is open.
+@MainActor @Observable
+final class AppModel {
+    enum Phase { case starting, signedOut, locked, open }
+
+    private(set) var phase = Phase.starting
+    private(set) var vault: Vault?
+    private(set) var account: Session?
+    private(set) var lastSync: Date?
+    private(set) var isSyncing = false
+    private(set) var isUnlocking = false
+    /// The server ended the sign-in. The vault stays readable.
+    private(set) var needsSignIn = false
+    /// Locked by hand: the person does not want the unlock question at once.
+    private(set) var lockedByHand = false
+    /// Shown in an alert.
+    var problem: String?
+    /// Shown for a moment at the bottom.
+    private(set) var toast: String?
+
+    @ObservationIgnored private var key: VaultKey?
+    @ObservationIgnored private var revision: Int64?
+    @ObservationIgnored private var api: VaultAPI?
+    @ObservationIgnored private var keeper: SessionKeeper?
+    /// Changes with every lock and sign-out, so that late answers find nothing to change.
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var syncAgain = false
+    @ObservationIgnored private var leftAt: ContinuousClock.Instant?
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
+    private let http = HTTPClient()
+
+    var transport: Transport { { [http] in try await http.send($0) } }
+    var phone: PhoneInfo { PhoneInfo(id: Preference.thisDevice, name: UIDevice.current.name) }
+
+    // MARK: Start, lock, unlock
+
+    /// Reads who is signed in. Waits while the phone has not been unlocked since it started: its storage is closed.
+    func start() {
+        guard phase == .starting, UIApplication.shared.isProtectedDataAvailable else { return }
+        clearEarlierInstallation()
+        do {
+            guard let session = try AppGroup.keychain.session() else { return phase = .signedOut }
+            use(session)
+            phase = .locked
+        } catch { problem = message(error) }
+    }
+
+    /// iOS keeps the keychain when an app is deleted. A new installation starts empty.
+    private func clearEarlierInstallation() {
+        let marker = URL.applicationSupportDirectory.appending(path: "installed")
+        guard !FileManager.default.fileExists(atPath: marker.path(percentEncoded: false)) else { return }
+        AppGroup.keychain.erase()
+        AppGroup.cache?.erase()
+        try? FileManager.default.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
+        try? Data().write(to: marker)
+    }
+
+    private func use(_ session: Session) {
+        let keeper = SessionKeeper(AppGroup.keychain, isStored: true)
+        self.keeper = keeper
+        account = session
+        api = VaultAPI(session: session, transport: transport, save: keeper.save)
+    }
+
+    func unlock() async {
+        guard phase == .locked, !isUnlocking else { return }
+        isUnlocking = true
+        defer { isUnlocking = false }
+        let mine = generation
+        do {
+            let context = try await Presence.check("Unlock your vault")
+            defer { context.invalidate() }
+            guard let key = try await OfflineVault.key(context) else {
+                // iOS deletes the key when the phone's passcode is turned off.
+                return erase("The key to your vault is no longer on this phone. Sign in again.")
+            }
+            if let (vault, content) = await OfflineVault.open(key) {
+                guard mine == generation else { return }
+                open(vault, key: key, content: content)
+                Task { await sync() }
+            } else {
+                guard let (vault, content) = try await fetch(key), mine == generation else { return }
+                try AppGroup.cache?.save(content, userKey: key)
+                open(vault, key: key, content: content)
+            }
+        } catch VaultError.cancelled {
+        } catch VaultError.deviceRemoved {
+            guard mine == generation else { return }
+            erase(message(VaultError.deviceRemoved))
+        } catch {
+            guard mine == generation else { return }
+            // Without the copy on this phone, signing in is the only way on.
+            if error as? VaultError == .signInAgain { needsSignIn = true }
+            problem = message(error)
+        }
+    }
+
+    private func open(_ vault: Vault, key: VaultKey, content: VaultCache.Content) {
+        self.vault = vault
+        self.key = key
+        revision = content.revision
+        lastSync = content.date
+        phase = .open
+        Task { await Suggestions.update(with: vault) }
+    }
+
+    func lock(byHand: Bool = false) {
+        guard phase == .open else { return }
+        lockedByHand = byHand
+        generation += 1
+        forget()
+        phase = .locked
+    }
+
+    private func forget() {
+        vault = nil
+        key = nil
+        revision = nil
+        isSyncing = false
+        syncAgain = false
+        toast = nil
+    }
+
+    func sceneChanged(to scene: ScenePhase) {
+        switch scene {
+        case .background:
+            leftAt = .now
+            if AppGroup.defaults.integer(forKey: Preference.lockAfter) == 0 { lock() }
+        case .active:
+            start()
+            if leftAt != nil { lockedByHand = false }
+            let minutes = Duration.seconds(AppGroup.defaults.integer(forKey: Preference.lockAfter))
+            // This clock runs on while the phone sleeps and ignores changes to the time of day.
+            if let leftAt, leftAt.duration(to: .now) >= minutes { lock() }
+            if leftAt != nil, phase == .open { Task { await sync() } }
+            leftAt = nil
+        default: break
+        }
+    }
+
+    // MARK: Signing in and out
+
+    /// Ends a sign-in, first or repeated, by bringing the vault to this phone.
+    func finishSignIn(_ signedIn: (session: Session, key: VaultKey)) async throws {
+        guard Presence.phoneHasPasscode else { throw VaultError.noPasscode }
+        let mine = generation
+        let keeper = SessionKeeper(AppGroup.keychain, isStored: false)
+        let api = VaultAPI(session: signedIn.session, transport: transport, save: keeper.save)
+        let revision = try await api.revision(), data = try await api.sync(), key = signedIn.key
+        let vault = try await Task.detached { try Vault(sync: data, userKey: key) }.value
+        try await api.claim(userID: vault.userID, email: vault.email)
+        if let known = account?.userID, known != vault.userID { throw VaultError.otherAccount }
+        guard mine == generation else { throw VaultError.cancelled }
+
+        let content = VaultCache.Content(sync: data, revision: revision)
+        let session = await api.session
+        self.keeper?.close()
+        do {
+            try AppGroup.keychain.saveUserKey(key)
+            guard let cache = AppGroup.cache else { throw VaultError.storage }
+            try cache.save(content, userKey: key)
+            try keeper.activate(session)
+        } catch {
+            erase(nil)
+            throw error
+        }
+        self.api = api
+        self.keeper = keeper
+        account = session
+        needsSignIn = false
+        generation += 1
+        isSyncing = false
+        open(vault, key: key, content: content)
+    }
+
+    func signOut() { erase(nil) }
+
+    private func erase(_ reason: String?) {
+        keeper?.close()
+        AppGroup.keychain.erase()
+        AppGroup.cache?.erase()
+        generation += 1
+        forget()
+        api = nil
+        keeper = nil
+        account = nil
+        lastSync = nil
+        needsSignIn = false
+        phase = .signedOut
+        problem = reason
+        Task { await Suggestions.clear() }
+    }
+
+    // MARK: Syncing
+
+    private func fetch(_ key: VaultKey) async throws -> (Vault, VaultCache.Content)? {
+        guard let api else { return nil }
+        // Asked first: a change made during the sync then brings another one.
+        let revision = try await api.revision()
+        let data = try await api.sync()
+        let vault = try await Task.detached { try Vault(sync: data, userKey: key) }.value
+        try await api.claim(userID: vault.userID, email: vault.email)
+        return (vault, VaultCache.Content(sync: data, revision: revision))
+    }
+
+    /// `asked`: the person wants to know how it went.
+    func sync(asked: Bool = false, force: Bool = false) async {
+        guard phase == .open, let key, let api else { return }
+        guard !isSyncing else { return syncAgain = syncAgain || force }
+        let mine = generation
+        isSyncing = true
+        defer { if mine == generation { isSyncing = false } }
+        var fetches = force || asked
+        do {
+            repeat {
+                if syncAgain { fetches = true }
+                syncAgain = false
+                if !fetches, try await api.revision() == revision {
+                    guard mine == generation else { return }
+                    lastSync = .now
+                    continue
+                }
+                guard let (vault, content) = try await fetch(key), mine == generation else { return }
+                self.vault = vault
+                revision = content.revision
+                lastSync = content.date
+                try await Task.detached { try AppGroup.cache?.save(content, userKey: key) }.value
+                guard mine == generation else { return }
+                Task { await Suggestions.update(with: vault) }
+            } while syncAgain
+            needsSignIn = false
+        } catch {
+            guard mine == generation else { return }
+            failed(error, tell: asked)
+        }
+    }
+
+    private func failed(_ error: any Error, tell: Bool) {
+        switch error as? VaultError {
+        case .deviceRemoved: erase(message(error))
+        case .signInAgain:
+            needsSignIn = true
+            if tell { problem = message(error) }
+        default: if tell { problem = message(error) }
+        }
+    }
+
+    func message(_ error: any Error) -> String {
+        (error as? VaultError)?.localizedDescription ?? "The answer from the server could not be read. Update the app or try again."
+    }
+
+    // MARK: Changes
+
+    /// Sends a change, then brings this phone's copy up to date. False when it failed, which is then on screen.
+    private func change(_ work: (VaultAPI) async throws -> Data?) async -> Bool {
+        guard let api, phase == .open else { return false }
+        let mine = generation
+        do {
+            let answer = try await work(api)
+            guard mine == generation else { return false }
+            if let answer {
+                _ = try vault?.replace(with: answer)
+                Task { await sync(force: true) }
+            }
+            return true
+        } catch {
+            guard mine == generation else { return false }
+            failed(error, tell: true)
+            return false
+        }
+    }
+
+    func save(_ content: ItemContent, id: String?, folderID: String?, favorite: Bool, needsCheck: Bool) async -> Bool {
+        await change { api in
+            guard let vault else { return nil }
+            let body = try vault.saveRequest(content, id: id, folderID: folderID, favorite: favorite, needsCheck: needsCheck)
+            return try await api.saveItem(body, id: id)
+        }
+    }
+
+    func place(_ item: VaultItem, folderID: String?, favorite: Bool) async -> Bool {
+        await change { try await $0.placeItem(item.id, folderID: folderID, favorite: favorite) }
+    }
+
+    func trash(_ item: VaultItem) async -> Bool { await removal { try await $0.trashItem(item.id) } }
+    func restore(_ item: VaultItem) async -> Bool { await removal { try await $0.restoreItem(item.id) } }
+    func deleteForever(_ item: VaultItem) async -> Bool { await removal { try await $0.deleteItemForever(item.id) } }
+    func deleteFolder(_ id: String) async -> Bool { await removal { try await $0.deleteFolder(id) } }
+
+    func saveFolder(_ name: String, id: String?) async -> Bool {
+        await removal { api in
+            guard let vault else { return }
+            try await api.saveFolder(try vault.folderRequest(name), id: id)
+        }
+    }
+
+    /// A change the server answers without the new state: the sync that brings it is part of it.
+    private func removal(_ work: (VaultAPI) async throws -> Void) async -> Bool {
+        let done = await change { try await work($0); return nil }
+        if done { await sync(force: true) }
+        return done
+    }
+
+    // MARK: Small things
+
+    func copy(_ text: String, _ label: String) {
+        let seconds = TimeInterval(AppGroup.defaults.integer(forKey: Preference.clipboardSeconds))
+        UIPasteboard.general.setItems(
+            [["public.utf8-plain-text": text]], options: [.localOnly: true, .expirationDate: Date.now.addingTimeInterval(seconds)]
+        )
+        show("\(label) copied")
+    }
+
+    func show(_ text: String) {
+        toast = text
+        toastTask?.cancel()
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { toast = nil }
+        }
+    }
+}

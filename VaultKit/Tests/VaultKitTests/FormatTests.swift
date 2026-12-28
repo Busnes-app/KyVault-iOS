@@ -1,0 +1,218 @@
+import Foundation
+import Testing
+@testable import VaultKit
+
+/// `Vectors/v1.json` and `v2.json` hold throwaway accounts made with another implementation of both formats.
+enum Vectors {
+    static func load(_ name: String) throws -> JSON {
+        let url = try #require(Bundle.module.url(forResource: name, withExtension: "json", subdirectory: "Vectors"))
+        return try JSON(parsing: Data(contentsOf: url))
+    }
+
+    static func userKey(_ vectors: JSON) throws -> VaultKey {
+        try VaultKey(encoded: #require(vectors["userKey"]?.string.flatMap { Data(base64Encoded: $0) }))
+    }
+
+    /// What a server would answer to a sync of these accounts.
+    static func sync(_ vectors: JSON) throws -> Data {
+        var ciphers: [JSON] = []
+        for (index, item) in (vectors["items"]?.array ?? []).enumerated() {
+            var cipher = try #require(item["enc"]?["cipher"])
+            cipher["id"] = .string("item-\(index)")
+            ciphers.append(cipher)
+        }
+        var profile: JSON = .object(["id": vectors["userId"]!, "email": .string("v@example.test")])
+        profile["privateKey"] = vectors["privateKey"]
+        if let id = vectors["orgId"], let key = vectors["orgKey"] {
+            profile["organizations"] = .array([.object(["id": id, "key": key, "name": .string("Team")])])
+        }
+        var folder = try #require(vectors["folder"])
+        folder["id"] = .string("folder")
+        return JSON.object(["profile": profile, "ciphers": .array(ciphers), "folders": .array([folder])]).data
+    }
+
+    static func vault(_ name: String) throws -> Vault {
+        let vectors = try load(name)
+        return try Vault(sync: sync(vectors), userKey: userKey(vectors))
+    }
+}
+
+@Suite struct FormatTests {
+    @Test(arguments: ["v1", "v2"]) func readsEveryItem(_ name: String) throws {
+        let vectors = try Vectors.load(name), vault = try Vectors.vault(name)
+        #expect(vault.folders.map(\.name) == ["Work"])
+        let items = try #require(vectors["items"]?.array)
+        #expect(vault.items.count == items.count)
+        for (index, item) in items.enumerated() {
+            let view = try #require(item["view"]), read = try #require(vault.items.first { $0.id == "item-\(index)" })
+            let content = try #require(read.content)
+            #expect(content.name == view["name"]?.string)
+            #expect(content.notes == view["notes"]?.string ?? "")
+            for field in read.kind.fields {
+                #expect(content[field.id] == view[read.kind.field]?[field.id]?.string ?? "", "\(field.id)")
+            }
+            #expect(content.uris.map(\.uri) == (view["login"]?["uris"]?.array ?? []).map { $0["uri"]?.string })
+            #expect(content.fields.map(\.name) == (view["fields"]?.array ?? []).map { $0["name"]?.string ?? "" })
+            #expect(content.history.map(\.password) == (view["passwordHistory"]?.array ?? []).map { $0["password"]?.string })
+        }
+    }
+
+    @Test func masterPasswordOpensTheAccount() throws {
+        let vectors = try Vectors.load("v1"), key = try Vectors.userKey(vectors)
+        let kdfs: [KDF] = [.pbkdf2(iterations: 600_000), .argon2id(iterations: 3, memoryMiB: 64, parallelism: 4)]
+        for (kdf, master) in zip(kdfs, try #require(vectors["masters"]?.array)) {
+            let sealed = try #require(master["key"]?.string), email = try #require(vectors["email"]?.string)
+            let right = try MasterKey(password: vectors["password"]!.string!, email: email, kdf: kdf)
+            #expect(try right.openUserKey(sealed) == key)
+            let wrong = try MasterKey(password: "wrong", email: email, kdf: kdf)
+            #expect(throws: CryptoError.wrongKey) { try wrong.openUserKey(sealed) }
+        }
+    }
+
+    @Test func refusesWeakOrExhaustingKDFs() {
+        for kdf in [KDF.pbkdf2(iterations: 1), .pbkdf2(iterations: 5_000), .argon2id(iterations: 3, memoryMiB: 1, parallelism: 4),
+                    .argon2id(iterations: 3, memoryMiB: 100_000, parallelism: 4)] {
+            #expect(throws: CryptoError.unsupported) { try MasterKey(password: "a", email: "b", kdf: kdf) }
+        }
+    }
+
+    @Test(arguments: ["v1", "v2"]) func anEditKeepsTheRest(_ name: String) throws {
+        var vault = try Vectors.vault(name)
+        let item = try #require(vault.items.first { $0.id == "item-0" }), old = try #require(item.content)
+        var edited = old
+        edited["password"] = "new one"
+        edited.name = "Renamed"
+        let saved = try save(edited, item.id, in: &vault)
+        #expect(saved.name == "Renamed")
+        #expect(saved["password"] == "new one")
+        #expect(saved.history.map(\.password) == [old.password, "old"])
+        #expect(saved.uris == old.uris && saved.fields == old.fields && saved.totp == old.totp && saved.notes == old.notes)
+    }
+
+    @Test(arguments: ["v1", "v2"]) func savesNewItemsOfEveryKind(_ name: String) throws {
+        var vault = try Vectors.vault(name)
+        for kind in ItemKind.allCases {
+            var content = ItemContent(kind: kind)
+            content.name = "New \(kind)"
+            for field in kind.fields { content[field.id] = "value of \(field.id)" }
+            content.fields = [CustomField(name: "a", value: "b", kind: .hidden)]
+            if kind == .login { content.uris = [LoginURI(uri: "https://a.test", match: 3), LoginURI(uri: "b.test")] }
+            #expect(try save(content, nil, in: &vault) == content)
+        }
+    }
+
+    @Test func fieldsThisAppDoesNotKnowSurviveAnEdit() throws {
+        for name in ["v1", "v2"] {
+            let vectors = try Vectors.load(name), key = try Vectors.userKey(vectors)
+            let vault = try Vectors.vault(name)
+            let before = try document(JSON(parsing: Vectors.sync(vectors))["ciphers"]!.array![0], key)
+            var edited = try #require(vault.items.first { $0.id == "item-0" }?.content)
+            edited.notes = "changed"
+            let body = try JSON(parsing: vault.saveRequest(edited, id: "item-0", folderID: nil, favorite: false, needsCheck: false))
+            let after = try document(body, key)
+            // Only the notes differ, byte for byte, in the opened document or the encrypted fields.
+            switch (before, after) {
+            case (.left(let old), .left(var new)):
+                var content = try #require(new["content"])
+                #expect(content["notes"]?.text == "changed")
+                content.set("notes", old["content"]!["notes"]!)
+                new.set("content", content)
+                #expect(new == old)
+            case (.right(let old), .right):
+                #expect(body["name"] == old["name"] && body["login"] == old["login"] && body["key"] == old["key"])
+                #expect(body["notes"] != old["notes"])
+            default: Issue.record("The format changed")
+            }
+        }
+    }
+
+    /// With `INTEROP_OUT` set, writes what the app would send, so that other software can try to open it.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["INTEROP_OUT"] != nil)) func writeInteropFile() throws {
+        var out: JSON = .object([:])
+        for name in ["v1", "v2"] {
+            let vault = try Vectors.vault(name)
+            var saved: [JSON] = []
+            for item in vault.items {
+                var content = try #require(item.content)
+                content.name += " edited"
+                content.notes = "Notes ü"
+                if item.kind == .login { content["password"] = "changed"; content.uris.append(LoginURI(uri: "https://new.test")) }
+                saved.append(try JSON(parsing: vault.saveRequest(content, id: item.id, folderID: nil, favorite: true, needsCheck: true)))
+            }
+            for kind in ItemKind.allCases {
+                var content = ItemContent(kind: kind)
+                content.name = "New"
+                for field in kind.fields { content[field.id] = "value of \(field.id)" }
+                content.fields = [CustomField(name: "a", value: "b", kind: .hidden)]
+                if kind == .login { content.uris = [LoginURI(uri: "https://a.test", match: 3)] }
+                saved.append(try JSON(parsing: vault.saveRequest(content, id: nil, folderID: nil, favorite: false, needsCheck: false)))
+            }
+            out[name] = .array(saved)
+        }
+        try out.data.write(to: URL(filePath: ProcessInfo.processInfo.environment["INTEROP_OUT"]!))
+    }
+
+    @Test func aChangedByteIsRefused() throws {
+        for (name, dot) in [("v1", "2."), ("v2", "7.")] {
+            let key = try Vectors.userKey(Vectors.load(name)), sealed = try EncString.encrypt("secret", key: key)
+            #expect(sealed.hasPrefix(dot))
+            #expect(try EncString.decryptText(sealed, key: key) == "secret")
+            var characters = Array(sealed)
+            let index = characters.count - 9
+            characters[index] = characters[index] == "A" ? "B" : "A"
+            #expect(throws: (any Error).self) { try EncString.decrypt(String(characters), key: key) }
+        }
+        let old = try Vectors.userKey(Vectors.load("v1")), new = try Vectors.userKey(Vectors.load("v2"))
+        #expect(throws: CryptoError.wrongKey) { try EncString.decrypt(EncString.encrypt("a", key: old), key: new) }
+        #expect(throws: CryptoError.unsupported) { try EncString.decrypt("0.AAAA|AAAA", key: old) }
+    }
+
+    /// The document of a sealed item, or the cipher itself.
+    private enum Either { case left(CBOR), right(JSON) }
+    private func document(_ cipher: JSON, _ userKey: VaultKey) throws -> Either {
+        guard let data = cipher["data"]?.string else { return .right(cipher) }
+        let itemKey = try VaultKey(encoded: EncString.decrypt(#require(cipher["key"]?.string), key: userKey))
+        return .left(try SealedItem.open(data, itemKey: itemKey))
+    }
+
+    private func save(_ content: ItemContent, _ id: String?, in vault: inout Vault) throws -> ItemContent {
+        var body = try JSON(parsing: vault.saveRequest(content, id: id, folderID: nil, favorite: false, needsCheck: false))
+        body["id"] = .string(id ?? "new")
+        return try #require(try vault.replace(with: body.data).content)
+    }
+}
+
+/// Published values for the ciphers written here.
+@Suite struct CipherTests {
+    private func data(_ hex: String) -> Data {
+        Data(stride(from: 0, to: hex.count, by: 2).map { offset in
+            let start = hex.index(hex.startIndex, offsetBy: offset)
+            return UInt8(hex[start..<hex.index(start, offsetBy: 2)], radix: 16)!
+        })
+    }
+
+    /// draft-irtf-cfrg-xchacha-03, A.3.1.
+    @Test func xChaCha20Poly1305() throws {
+        let plain = Data("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".utf8)
+        let sealed = try VaultKit.XChaCha20Poly1305.seal(
+            plain, key: data("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"),
+            nonce: data("404142434445464748494a4b4c4d4e4f5051525354555657"), aad: data("50515253c0c1c2c3c4c5c6c7")
+        )
+        #expect(sealed.suffix(16) == data("c0875924c1c7987947deafd8780acf49"))
+    }
+
+    /// C2SP XAES-256-GCM, both vectors.
+    @Test func xAES256GCM() throws {
+        let nonce = Data("ABCDEFGHIJKLMNOPQRSTUVWX".utf8), plain = Data("XAES-256-GCM".utf8)
+        let first = try XAES256GCM.seal(plain, key: Data(repeating: 1, count: 32), nonce: nonce, aad: Data())
+        #expect(first == data("ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271"))
+        let second = try XAES256GCM.seal(plain, key: Data(repeating: 3, count: 32), nonce: nonce, aad: Data("c2sp.org/XAES-256-GCM".utf8))
+        #expect(second == data("986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d"))
+    }
+
+    @Test func cborRefusesDamage() {
+        for hex in ["", "5f", "9affffffff", "bb7fffffffffffffff", "62ff", "61ff", "0000", String(repeating: "81", count: 40)] {
+            #expect(throws: (any Error).self) { try CBOR(decoding: data(hex)) }
+        }
+    }
+}
