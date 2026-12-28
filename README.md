@@ -44,7 +44,15 @@ anybody can get a site, which keeps a login from being offered to strangers.
 ## Where the code comes from
 
 The app was written from the public description of the protocol and from what the server accepts. It contains no code from
-Bitwarden's apps or SDK, and changes must keep it that way. Argon2, the word list and the public suffix list are under their own licences, shown
-in the app under *About*.
+Bitwarden's apps or SDK, and changes must keep it that way.
+
+## License
+
+[MIT](LICENSE.txt). Parts by others keep their own licences, which the app also shows under *About*:
+
+- Argon2: [CC0 or Apache 2.0](VaultKit/Sources/CArgon2/LICENSE)
+- EFF word list: [its licence](VaultKit/Sources/VaultKit/Resources/WORDLIST-LICENSE.txt)
+- Public suffix list: [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/)
+- Space Grotesk font: [SIL Open Font License 1.1](Shared/Fonts/SpaceGrotesk-OFL.txt)
 
 Krotri, built on Ky Technologies.
