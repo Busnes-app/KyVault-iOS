@@ -5,15 +5,14 @@
 	<!-- The sealed copy of the vault, and the user key in the keychain, for the app and its AutoFill extension. -->
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.org.kysecurity.vault</string>
+		<string>group.$(KY_APP_ID)</string>
 	</array>
 	<key>com.apple.developer.authentication-services.autofill-credential-provider</key>
 	<true/>
 	<!-- Lets the Krotri sign-in page hand its answer to this app alone. -->
 	<key>com.apple.developer.associated-domains</key>
 	<array>
-		<string>webcredentials:vault.krotri.app</string>
-		<string>webcredentials:vault.staging.krotri.app</string>
+		<string>webcredentials:$(KY_VAULT_HOST)</string>
 	</array>
 </dict>
 </plist>

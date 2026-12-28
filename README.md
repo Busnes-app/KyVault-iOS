@@ -28,6 +28,9 @@ swift test --package-path VaultKit
 xcodebuild -project KyVault.xcodeproj -scheme KyVault -destination 'platform=iOS Simulator,name=iPhone 18 Pro' build
 ```
 
+A Debug build is an app of its own, "Vault Staging" (`org.kysecurity.vault.staging`). It signs in to Krotri's test servers
+and sits beside the real app without sharing anything with it.
+
 The user interface tests walk through the app against a test server. They are skipped unless `TEST_RUNNER_VAULT_SERVER`,
 `TEST_RUNNER_VAULT_EMAIL` and `TEST_RUNNER_VAULT_PASSWORD` name one. `scripts/render-icons.swift` draws the app icons and
 `scripts/theme-colorsets.py` writes the theme colours. `scripts/public-suffixes.swift` renews the list of names under which

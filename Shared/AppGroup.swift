@@ -4,7 +4,12 @@ import VaultKit
 
 /// What the app shares with its AutoFill extension.
 enum AppGroup {
+    /// The staging build is an app of its own: "group." and KY_APP_ID from the project.
+    #if DEBUG
+    static let name = "group.org.kysecurity.vault.staging"
+    #else
     static let name = "group.org.kysecurity.vault"
+    #endif
 
     static let keychain = Keychain(sharedGroup: name)
     static var defaults: UserDefaults { UserDefaults(suiteName: name) ?? .standard }
