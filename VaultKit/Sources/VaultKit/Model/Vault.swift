@@ -84,9 +84,6 @@ public struct Vault: Sendable {
         let memberships = profile["organizations"]?.array ?? []
         let wrapped = profile["accountKeys"]?["publicKeyEncryptionKeyPair"]?["wrappedPrivateKey"]?.string
             ?? profile["privateKey"]?.string
-        if isNew, !Self.fits(userKey, privateKey: wrapped, ciphers: ciphers, folders: answer["folders"]?.array ?? []) {
-            throw VaultError.otherKey
-        }
         if !memberships.isEmpty, let wrapped, let rsa = try? RSAKey(pkcs8: EncString.decrypt(wrapped, key: userKey)) {
             for organization in memberships {
                 guard let id = organization["id"]?.string, let sealed = organization["key"]?.string,
@@ -94,6 +91,9 @@ public struct Vault: Sendable {
                 organizationKeys[id] = key
                 organizations.append(VaultOrganization(id: id, name: organization["name"]?.string ?? "Organisation"))
             }
+        }
+        if isNew, !fits(privateKey: wrapped, ciphers: ciphers, folders: answer["folders"]?.array ?? []) {
+            throw VaultError.otherKey
         }
         folders = (answer["folders"]?.array ?? []).compactMap { folder in
             guard let id = folder["id"]?.string, let sealed = folder["name"]?.string else { return nil }
@@ -108,16 +108,24 @@ public struct Vault: Sendable {
     }
 
     /// Asks only what the user key itself encrypts, so a format this app does not know says nothing about the key. Single
-    /// damaged entries are no reason to refuse the rest. The private key opens everything shared by an organization; it
-    /// decides only in a vault without own items and folders, and never outvotes them.
-    private static func fits(_ userKey: VaultKey, privateKey: String?, ciphers: [JSON], folders: [JSON]) -> Bool {
-        let own = ciphers.filter { $0["organizationId"]?.string == nil }.compactMap { cipher in
+    /// damaged entries are no reason to refuse the rest, nor is an organization that can't be opened beside own entries.
+    /// Without own items and folders, the private key and the organizations' items decide.
+    private func fits(privateKey: String?, ciphers: [JSON], folders: [JSON]) -> Bool {
+        func sealed(_ cipher: JSON) -> String? {
             [cipher["key"], cipher["name"]].compactMap { $0?.string }.first { !$0.isEmpty }
         }
-        var sealed = (own + folders.compactMap { $0["name"]?.string }).filter { !$0.isEmpty }
-        if sealed.isEmpty { sealed = [privateKey].compactMap { $0 }.filter { !$0.isEmpty } }
-        let opened = sealed.count { (try? EncString.decrypt($0, key: userKey)) != nil }
-        return opened * 2 >= sealed.count
+        func mostOpen(_ entries: [(text: String, key: VaultKey?)]) -> Bool {
+            let opened = entries.count { entry in entry.key.map { (try? EncString.decrypt(entry.text, key: $0)) != nil } ?? false }
+            return opened * 2 >= entries.count
+        }
+        let own = (ciphers.filter { $0["organizationId"]?.string == nil }.compactMap(sealed)
+            + folders.compactMap { $0["name"]?.string }).filter { !$0.isEmpty }
+        guard own.isEmpty else { return mostOpen(own.map { ($0, userKey) }) }
+        let shared = ciphers.compactMap { cipher in
+            sealed(cipher).map { (text: $0, key: cipher["organizationId"]?.string.flatMap { organizationKeys[$0] }) }
+        }
+        let account = [privateKey].compactMap { $0 }.filter { !$0.isEmpty }.map { (text: $0, key: Optional(userKey)) }
+        return mostOpen(account) && mostOpen(shared)
     }
 
     /// Takes over the server's answer to a change, without a full sync.

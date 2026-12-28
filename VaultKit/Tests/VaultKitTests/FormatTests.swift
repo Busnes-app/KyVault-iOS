@@ -255,6 +255,36 @@ enum Vectors {
         _ = try Vault(sync: answer.data, userKey: other, isNew: true)
     }
 
+    /// With organization items only, a copy that opens none of them is refused, whatever the reason.
+    @Test func aSharedVaultNeedsItsOrganizationKey() throws {
+        let vectors = try Vectors.load("v1"), key = try Vectors.userKey(vectors)
+        var sync = try JSON(parsing: Vectors.sync(vectors))
+        let mixed = sync, shared = sync["ciphers"]!.array!.filter { $0["organizationId"]?.string != nil }
+        #expect(!shared.isEmpty)
+        sync["ciphers"] = .array(shared)
+        sync["folders"] = .array([])
+        let vault = try Vault(sync: sync.data, userKey: key, isNew: true)
+        #expect(vault.items.allSatisfy { $0.content != nil })
+
+        func with(_ sync: JSON, _ change: (inout JSON) -> Void) -> Data {
+            var sync = sync, profile = sync["profile"]!
+            change(&profile)
+            sync["profile"] = profile
+            return sync.data
+        }
+        func otherOrganizationKey(_ profile: inout JSON) {
+            var organization = profile["organizations"]!.array![0]
+            organization["key"] = .string("4.AAAA")
+            profile["organizations"] = .array([organization])
+        }
+        for broken in [with(sync, otherOrganizationKey), with(sync) { $0["organizations"] = .array([]) },
+                       with(sync) { $0["privateKey"] = nil }] {
+            #expect(throws: VaultError.otherKey) { try Vault(sync: broken, userKey: key, isNew: true) }
+        }
+        // Beside own items, it holds up nothing.
+        _ = try Vault(sync: with(mixed, otherOrganizationKey), userKey: key, isNew: true)
+    }
+
     @Test(arguments: ["4.||", "4.", "4.|", "6.|x", ".", "", "4.AAAA"]) func aBrokenOrganizationKeyIsPassedOver(_ sealed: String) throws {
         let vectors = try Vectors.load("v1")
         var sync = try JSON(parsing: Vectors.sync(vectors)), profile = sync["profile"]!
