@@ -64,8 +64,8 @@ enum EncString {
 
     private static func openCose(_ data: Data, algorithm: CoseAlgorithm, id: Data, key: Data) throws -> Data {
         let message = try Cose(data)
-        guard message.header[.int(1)]?.int == algorithm.rawValue else { throw CryptoError.unsupported }
         if let named = message.header[.int(4)]?.bytes, named != id { throw CryptoError.wrongKey }
+        guard message.header[.int(1)]?.int == algorithm.rawValue else { throw CryptoError.unsupported }
         guard message.nonce.count == CoseAlgorithm.nonceBytes else { throw CryptoError.malformed }
         let plain = try algorithm.open(
             message.sealed, key: key, nonce: message.nonce, aad: Cose.aad(message.headerBytes)

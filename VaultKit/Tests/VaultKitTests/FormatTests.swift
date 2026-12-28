@@ -236,6 +236,21 @@ enum Vectors {
         answer["ciphers"] = .array(ciphers)
         let vault = try Vault(sync: answer.data, userKey: key, isNew: true)
         #expect(vault.items.count { $0.content == nil } == 2)
+        // An encryption this app does not know tells nothing, but something has to open.
+        let own = ciphers[2...].first { $0["organizationId"]?.string == nil }!
+        func sealed(_ key: String) -> JSON { var item = own; item["key"] = .string(key); return item }
+        func copy(_ items: [JSON]) -> Data {
+            var answer = answer
+            answer["ciphers"] = .array(items)
+            answer["folders"] = .array([])
+            return answer.data
+        }
+        _ = try Vault(sync: copy([own, sealed("9.AAAA"), sealed("9.AAAA")]), userKey: key, isNew: true)
+        // An item key that opens and is no key reads nothing.
+        let noKey = try EncString.encrypt("no key", key: key)
+        for items in [[sealed("9.AAAA")], [sealed(noKey)], [own, sealed(noKey), sealed(noKey)]] {
+            #expect(throws: VaultError.otherKey) { try Vault(sync: copy(items), userKey: key, isNew: true) }
+        }
         // Without own items and folders, the private key tells.
         answer["ciphers"] = .array([])
         answer["folders"] = .array([])

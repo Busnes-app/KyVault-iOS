@@ -40,7 +40,7 @@ public enum VaultKey: Equatable, Sendable, CustomStringConvertible, CustomDebugS
             self = .aesHmac(encryption: Data(encoded.prefix(32)), mac: Data(encoded.suffix(32)))
             return
         }
-        guard encoded.count > 64 else { throw CryptoError.unsupported }
+        guard encoded.count > 64 else { throw CryptoError.malformed }
         let cose = try CBOR(decoding: try encoded.unpadded())
         guard cose[.int(1)]?.int == 4, let algorithm = cose[.int(3)]?.int.flatMap(CoseAlgorithm.init),
               let id = cose[.int(2)]?.bytes, id.count == 16,

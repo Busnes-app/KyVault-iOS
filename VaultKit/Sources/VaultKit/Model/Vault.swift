@@ -107,25 +107,39 @@ public struct Vault: Sendable {
         sort()
     }
 
-    /// Asks only what the user key itself encrypts, so a format this app does not know says nothing about the key. Single
+    /// Asks the outermost value of each entry, so an item format this app does not know says nothing about the key. Single
     /// damaged entries are no reason to refuse the rest, nor is an organization that can't be opened beside own entries.
     /// Without own items and folders, the private key and the organizations' items decide.
     private func fits(privateKey: String?, ciphers: [JSON], folders: [JSON]) -> Bool {
-        func sealed(_ cipher: JSON) -> String? {
-            [cipher["key"], cipher["name"]].compactMap { $0?.string }.first { !$0.isEmpty }
+        /// Nil when the encryption itself is unknown here, which tells nothing either way.
+        func opens(_ text: String, _ key: VaultKey?, isKey: Bool = false) -> Bool? {
+            guard let key else { return false }
+            do {
+                let plain = try EncString.decrypt(text, key: key)
+                if isKey { _ = try VaultKey(encoded: plain) }
+                return true
+            } catch CryptoError.unsupported {
+                return nil
+            } catch {
+                return false
+            }
         }
-        func mostOpen(_ entries: [(text: String, key: VaultKey?)]) -> Bool {
-            let opened = entries.count { entry in entry.key.map { (try? EncString.decrypt(entry.text, key: $0)) != nil } ?? false }
-            return opened * 2 >= entries.count
+        func opens(_ cipher: JSON) -> Bool? {
+            let owner = cipher["organizationId"]?.string.map { organizationKeys[$0] } ?? userKey
+            if let key = cipher["key"]?.string, !key.isEmpty { return opens(key, owner, isKey: true) }
+            guard let name = cipher["name"]?.string, !name.isEmpty else { return nil }
+            return opens(name, owner)
         }
-        let own = (ciphers.filter { $0["organizationId"]?.string == nil }.compactMap(sealed)
-            + folders.compactMap { $0["name"]?.string }).filter { !$0.isEmpty }
-        guard own.isEmpty else { return mostOpen(own.map { ($0, userKey) }) }
-        let shared = ciphers.compactMap { cipher in
-            sealed(cipher).map { (text: $0, key: cipher["organizationId"]?.string.flatMap { organizationKeys[$0] }) }
-        }
-        let account = [privateKey].compactMap { $0 }.filter { !$0.isEmpty }.map { (text: $0, key: Optional(userKey)) }
-        return mostOpen(account) && mostOpen(shared)
+        func most(_ answers: [Bool]) -> Bool { answers.count { $0 } * 2 >= answers.count }
+
+        let names = folders.compactMap { $0["name"]?.string }.filter { !$0.isEmpty }
+        let own = ciphers.filter { $0["organizationId"]?.string == nil }.compactMap(opens)
+            + names.compactMap { opens($0, userKey) }
+        guard own.isEmpty else { return most(own) }
+        let account = [privateKey].compactMap { $0 }.filter { !$0.isEmpty }
+        if ciphers.isEmpty, names.isEmpty { return account.allSatisfy { opens($0, userKey) == true } }
+        let shared = ciphers.filter { $0["organizationId"]?.string != nil }.compactMap(opens)
+        return most(account.compactMap { opens($0, userKey) }) && most(shared) && shared.contains(true)
     }
 
     /// Takes over the server's answer to a change, without a full sync.
