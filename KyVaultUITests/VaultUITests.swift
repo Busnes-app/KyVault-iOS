@@ -163,6 +163,27 @@ final class VaultUITests: XCTestCase {
         XCTAssertFalse(again.waitForExistence(timeout: 5))
     }
 
+    /// Control Center covers the app without sending it to the background. A moment is fine, a while is not.
+    func testLocksBehindControlCenter() throws {
+        signIn()
+        tab("Settings").tap()
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Lock,'")).firstMatch.tap()
+        app.buttons["Immediately"].tap()
+        for (seconds, isLocked) in [(2.0, false), (17.0, true)] {
+            let corner = app.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.005))
+            corner.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.6)))
+            Thread.sleep(forTimeInterval: seconds)
+            let screen = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            screen.name = "control-center-\(Int(seconds))"
+            screen.lifetime = .keepAlways
+            add(screen)
+            XCTAssertEqual(app.state, .runningForeground)
+            let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+            springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98)).tap()
+            XCTAssertEqual(unlockButton.waitForExistence(timeout: 5), isLocked)
+        }
+    }
+
     /// The bar is at the bottom on iPhone and at the top on iPad.
     private func tab(_ name: String) -> XCUIElement {
         let bar = app.tabBars.buttons[name]

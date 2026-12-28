@@ -77,7 +77,6 @@ public struct Vault: Sendable {
         let answer = try JSON(parsing: sync)
         guard let profile = answer["profile"], let id = profile["id"]?.string, let ciphers = answer["ciphers"]?.array
         else { throw CryptoError.malformed }
-        if isNew, !Self.fits(userKey, ciphers: ciphers, folders: answer["folders"]?.array ?? []) { throw VaultError.otherKey }
         userID = id
         email = profile["email"]?.string ?? ""
         self.userKey = userKey
@@ -85,6 +84,9 @@ public struct Vault: Sendable {
         let memberships = profile["organizations"]?.array ?? []
         let wrapped = profile["accountKeys"]?["publicKeyEncryptionKeyPair"]?["wrappedPrivateKey"]?.string
             ?? profile["privateKey"]?.string
+        if isNew, !Self.fits(userKey, privateKey: wrapped, ciphers: ciphers, folders: answer["folders"]?.array ?? []) {
+            throw VaultError.otherKey
+        }
         if !memberships.isEmpty, let wrapped, let rsa = try? RSAKey(pkcs8: EncString.decrypt(wrapped, key: userKey)) {
             for organization in memberships {
                 guard let id = organization["id"]?.string, let sealed = organization["key"]?.string,
@@ -106,12 +108,13 @@ public struct Vault: Sendable {
     }
 
     /// Asks only what the user key itself encrypts, so a format this app does not know says nothing about the key. Single
-    /// damaged entries are no reason to refuse the rest.
-    private static func fits(_ userKey: VaultKey, ciphers: [JSON], folders: [JSON]) -> Bool {
+    /// damaged entries are no reason to refuse the rest. The private key opens everything shared by an organization, and may
+    /// be the only sign in a vault without own items.
+    private static func fits(_ userKey: VaultKey, privateKey: String?, ciphers: [JSON], folders: [JSON]) -> Bool {
         let own = ciphers.filter { $0["organizationId"]?.string == nil }.compactMap { cipher in
             [cipher["key"], cipher["name"]].compactMap { $0?.string }.first { !$0.isEmpty }
         }
-        let sealed = own + folders.compactMap { $0["name"]?.string }.filter { !$0.isEmpty }
+        let sealed = (own + folders.compactMap { $0["name"]?.string } + [privateKey].compactMap { $0 }).filter { !$0.isEmpty }
         let opened = sealed.count { (try? EncString.decrypt($0, key: userKey)) != nil }
         return opened * 2 >= sealed.count
     }

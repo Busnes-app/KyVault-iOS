@@ -236,10 +236,18 @@ enum Vectors {
         answer["ciphers"] = .array(ciphers)
         let vault = try Vault(sync: answer.data, userKey: key, isNew: true)
         #expect(vault.items.count { $0.content == nil } == 2)
-        // An empty vault fits every key.
+        // Without own items and folders, the private key tells.
         answer["ciphers"] = .array([])
         answer["folders"] = .array([])
+        var profile = answer["profile"]!
+        profile["privateKey"] = .string(try EncString.encrypt("a private key", key: key))
+        answer["profile"] = profile
         _ = try Vault(sync: answer.data, userKey: key, isNew: true)
+        #expect(throws: VaultError.otherKey) { try Vault(sync: answer.data, userKey: other, isNew: true) }
+        // An empty vault without one fits every key.
+        profile["privateKey"] = nil
+        answer["profile"] = profile
+        _ = try Vault(sync: answer.data, userKey: other, isNew: true)
     }
 
     @Test(arguments: ["4.||", "4.", "4.|", "6.|x", ".", "", "4.AAAA"]) func aBrokenOrganizationKeyIsPassedOver(_ sealed: String) throws {

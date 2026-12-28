@@ -30,6 +30,8 @@ final class AppModel {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var syncAgain = false
     @ObservationIgnored private var leftAt: ContinuousClock.Instant?
+    /// Since when the open vault has not been in use: Control Center and calls cover the app without it leaving the screen.
+    @ObservationIgnored private var idleSince: ContinuousClock.Instant?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     private let http = HTTPClient()
 
@@ -119,6 +121,7 @@ final class AppModel {
         lockedByHand = byHand
         generation += 1
         forget()
+        idleSince = nil
         phase = .locked
     }
 
@@ -133,15 +136,20 @@ final class AppModel {
 
     func sceneChanged(to scene: ScenePhase) {
         switch scene {
+        case .inactive:
+            if phase == .open, idleSince == nil { idleSince = .now }
         case .background:
             leftAt = .now
             if AppGroup.defaults.integer(forKey: Preference.lockAfter) == 0 { lock() }
         case .active:
             start()
             if leftAt != nil { lockedByHand = false }
-            let minutes = Duration.seconds(AppGroup.defaults.integer(forKey: Preference.lockAfter))
+            // Going to the background locks at once if the person chose that. The app's own Face ID question also makes
+            // it inactive, so without the background a few seconds are always allowed.
+            let limit = max(AppGroup.defaults.integer(forKey: Preference.lockAfter), leftAt == nil ? 15 : 0)
             // This clock runs on while the phone sleeps and ignores changes to the time of day.
-            if let leftAt, leftAt.duration(to: .now) >= minutes { lock() }
+            if let since = idleSince ?? leftAt, since.duration(to: .now) >= .seconds(limit) { lock() }
+            idleSince = nil
             if leftAt != nil, phase == .open { Task { await sync() } }
             leftAt = nil
         default: break
