@@ -208,7 +208,7 @@ final class AppModel {
         } catch VaultError.noVault { throw VaultError.noVault } catch {
             let refused = error as? PageRefused
             let last = await signIn.step
-            let step = signedIn ? "sync" : refused.map { "page, \($0.reason)" } ?? last
+            let step = signedIn ? "sync" : refused.map { "page, \($0.isUnlinked ? "app and site not linked yet" : $0.code)" } ?? last
             Self.log.error("Krotri sign-in ended at: \(signedIn ? "sync" : last, privacy: .public) \(refused?.code ?? "", privacy: .public)")
             if error as? VaultError == .cancelled, step == "page" || account != nil { throw VaultError.cancelled }
             throw SignInProblem(text: message(refused != nil || error as? VaultError == .cancelled ? VaultError.unfinished : error), step: step)

@@ -62,7 +62,11 @@ public actor KrotriSignIn {
         )
         try session.takeTokens(from: reply.json)
 
-        let api = VaultAPI(session: session, transport: { try await self.noting($0) }, save: { _ in })
+        // Weak: this object keeps `api`, and both would stay in memory with the key and the tokens.
+        let api = VaultAPI(session: session, transport: { [weak self] request in
+            guard let self else { throw VaultError.unfinished }
+            return try await self.noting(request)
+        }, save: { _ in })
         let claimed = try await api.call("POST", "/api/tenancy/keyring/binding", Data("{}".utf8))
         guard let binding = try? JSONDecoder().decode(KeyringBinding.self, from: claimed.body),
               KeyringHandoff.isOwn(binding, attempt: attempt, code: code, nonce: page.nonce),

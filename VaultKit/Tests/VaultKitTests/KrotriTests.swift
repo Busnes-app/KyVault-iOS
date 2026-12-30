@@ -94,6 +94,9 @@ import Testing
 
     private final class Box: @unchecked Sendable { var start: JSON = .null; var pk = ""; var hasVault = true }
 
+    private final class Last: @unchecked Sendable { weak var signIn: KrotriSignIn? }
+    private let last = Last()
+
     private func signIn(_ trick: Trick) async throws -> (Session, VaultKey, VaultKey) {
         let vault = HostedVault.staging, userKey = try VaultKey(encoded: Data.random(64)), subkey = try Data.random(32), box = Box()
         box.hasVault = trick != .noVault
@@ -170,6 +173,7 @@ import Testing
             let packet = Data([1]) + sender.encapsulatedKey + (try sender.seal(subkey, authenticating: transcript))
             return URL(string: back + "#kh=\(packet.base64URL)&kh_pk=xwing:1&kh_kv=\(version)&kh_rv=\(ring)")!
         }
+        last.signIn = signIn
         guard trick == .noVault else {
             let (session, key) = try await signIn.signIn(openPage: openPage)
             return (session, key, userKey)
@@ -193,6 +197,13 @@ import Testing
     @Test func waitsForTheVault() async throws {
         let (session, key, expected) = try await signIn(.noVault)
         #expect(key.encoded == expected.encoded && session.isKrotri)
+    }
+
+    /// The key and the tokens leave the memory with the sign-in, finished or not.
+    @Test(arguments: [Trick.none, .noVault, .keyringRefused])
+    private func leavesNothingInMemory(_ trick: Trick) async {
+        _ = try? await signIn(trick)
+        #expect(last.signIn == nil)
     }
 
     @Test func saysWhatIsMissing() async {
