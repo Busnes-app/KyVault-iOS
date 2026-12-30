@@ -56,6 +56,7 @@ private struct NoVaultView: View {
     @Environment(\.dismiss) private var dismiss
     let signIn: KrotriSignIn
     @State private var isStillMissing = false
+    @State private var running: Task<Void, any Error>?
     @State private var problem: String?
 
     var body: some View {
@@ -81,21 +82,29 @@ private struct NoVaultView: View {
             .frame(maxWidth: 460)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(.themeBackground)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel", role: .cancel) { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel", role: .cancel) { cancel() } } }
         }
         .interactiveDismissDisabled()
         .problemAlert($problem)
     }
 
+    /// The person changed their mind: an answer still on its way must not open the vault any more.
+    private func cancel() {
+        running?.cancel()
+        dismiss()
+    }
+
     private func goOn() async {
+        let task = Task { try await model.finish(signIn) { try await signIn.openVault() } }
+        running = task
         do {
-            try await model.finish(signIn) { try await signIn.openVault() }
+            try await task.value
             dismiss()
         } catch VaultError.noVault {
             isStillMissing = true
             AccessibilityNotification.Announcement("There is still no vault.").post()
         } catch VaultError.cancelled {
-        } catch { problem = model.message(error) }
+        } catch { if !task.isCancelled { problem = model.message(error) } }
     }
 }
 

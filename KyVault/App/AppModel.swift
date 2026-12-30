@@ -167,8 +167,8 @@ final class AppModel {
 
     // MARK: Signing in and out
 
-    /// Ends a sign-in, first or repeated, by bringing the vault to this phone.
-    func finishSignIn(_ signedIn: (session: Session, key: VaultKey)) async throws {
+    /// Ends a sign-in, first or repeated, by bringing the vault to this phone. A cancelled task saves nothing.
+    func finishSignIn(_ signedIn: (session: Session, key: VaultKey), transport: Transport? = nil) async throws {
         guard Presence.phoneHasPasscode else { throw VaultError.noPasscode }
         let mine = generation
         var old = self.vault
@@ -179,7 +179,7 @@ final class AppModel {
             if let key = try await OfflineVault.key(context) { old = await OfflineVault.open(key)?.vault }
         }
         let keeper = SignInStore(AppGroup.keychain, cache: AppGroup.cache, isStored: false)
-        let api = VaultAPI(session: signedIn.session, transport: transport) { try keeper.save($0) }
+        let api = VaultAPI(session: signedIn.session, transport: transport ?? self.transport) { try keeper.save($0) }
         let key = StoredKey(key: signedIn.key)
         let (vault, content, session) = try await current { [old] in
             let (vault, content) = try await Self.fetch(api, key: key, old: old)
@@ -187,6 +187,7 @@ final class AppModel {
         }
         if let known = account?.userID, known != vault.userID { throw VaultError.otherAccount }
         guard mine == generation else { throw VaultError.cancelled }
+        try Task.checkCancellation()
 
         try keeper.activate(session, key: key, content: content, replacing: self.keeper)
         self.api = api
@@ -200,16 +201,17 @@ final class AppModel {
 
     /// A sign-in with a Krotri account. Only closing the page or the Face ID question ends it without a word.
     func finish(_ signIn: KrotriSignIn, _ work: () async throws -> (Session, VaultKey)) async throws {
-        var signedIn = false
         do {
-            let result = try await work()
-            signedIn = true
-            try await finishSignIn(result)
+            // The account keeps this transport, so it must not keep the sign-in, which holds the key.
+            try await finishSignIn(try await work()) { [weak signIn, transport] request in
+                guard let signIn else { return try await transport(request) }
+                return try await signIn.noting(request)
+            }
         } catch VaultError.noVault { throw VaultError.noVault } catch {
             let refused = error as? PageRefused
             let last = await signIn.step
-            let step = signedIn ? "sync" : refused.map { "page, \($0.isUnlinked ? "app and site not linked yet" : $0.code)" } ?? last
-            Self.log.error("Krotri sign-in ended at: \(signedIn ? "sync" : last, privacy: .public) \(refused?.code ?? "", privacy: .public)")
+            let step = refused.map { "page, \($0.isUnlinked ? "app and site not linked yet" : $0.code)" } ?? last
+            Self.log.error("Krotri sign-in ended at: \(last, privacy: .public) \(refused?.code ?? "", privacy: .public)")
             if error as? VaultError == .cancelled, step == "page" || account != nil { throw VaultError.cancelled }
             throw SignInProblem(text: message(refused != nil || error as? VaultError == .cancelled ? VaultError.unfinished : error), step: step)
         }

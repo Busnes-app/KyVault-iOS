@@ -99,7 +99,8 @@ public actor KrotriSignIn {
         step = status.map { "\(name) \($0)" } ?? name
     }
 
-    private func noting(_ request: URLRequest) async throws -> HTTPReply {
+    /// Sends a request and keeps its name and the answer's status as the last step.
+    public func noting(_ request: URLRequest) async throws -> HTTPReply {
         let name = request.url?.lastPathComponent ?? ""
         note(name, nil)
         let reply = try await transport(request)
