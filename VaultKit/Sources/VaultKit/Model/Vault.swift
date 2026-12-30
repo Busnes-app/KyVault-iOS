@@ -94,7 +94,9 @@ public struct Vault: Sendable {
             }
         }
         if isNew, !fits(privateKey: wrapped, ciphers: ciphers, folders: answer["folders"]?.array ?? []) {
-            throw VaultError.otherKey
+            // With the account's own key still right, a new sign-in would not help.
+            let isSameKey = wrapped.map { (try? EncString.decrypt($0, key: userKey)) != nil } ?? false
+            throw old != nil && isSameKey ? VaultError.unreadable : .otherKey
         }
         folders = (answer["folders"]?.array ?? []).compactMap { folder in
             guard let id = folder["id"]?.string, let sealed = folder["name"]?.string else { return nil }

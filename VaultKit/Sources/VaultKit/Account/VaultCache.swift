@@ -15,6 +15,16 @@ public struct VaultCache: Sendable {
             self.revision = revision
             self.date = date
         }
+
+        /// Takes over the server's answer to a change. The revision stays, so the next sync still asks for everything.
+        public mutating func replace(with answer: Data) throws {
+            var all = try JSON(parsing: sync)
+            let cipher = try JSON(parsing: answer)
+            guard let id = cipher["id"]?.string, var ciphers = all["ciphers"]?.array else { throw CryptoError.malformed }
+            ciphers.removeAll { $0["id"]?.string == id }
+            all["ciphers"] = .array(ciphers + [cipher])
+            sync = all.data
+        }
     }
 
     private static let label = Data("krotri-vault/cache/v1".utf8)

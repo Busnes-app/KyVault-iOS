@@ -87,6 +87,26 @@ private final class FakeSecrets: PhoneSecrets {
         #expect(opened == "three" && secrets.token == "three")
     }
 
+    /// A change the server took must be here after locking, even when no sync brings it.
+    @Test func anAcceptedChangeStays() throws {
+        let vectors = try Vectors.load("v1"), key = StoredKey(key: try Vectors.userKey(vectors)), store = try signedIn(key)
+        let sync = try Vectors.sync(vectors), all = try JSON(parsing: sync)["ciphers"]!.array!
+        try store.save(.init(sync: sync, revision: 7), key: key)
+        var changed = all[0], added = all[0]
+        changed["name"] = all[1]["name"]
+        added["id"] = .string("new")
+        for answer in [changed, added] { try store.save(change: answer.data, key: key) }
+        let content = try #require(cache.load(key: key)), after = try JSON(parsing: content.sync)["ciphers"]!.array!
+        #expect(content.revision == 7 && after.count == all.count + 1)
+        #expect(after.contains(changed) && after.contains(added) && !after.contains(all[0]) && after.contains(all[1]))
+        #expect(try Vault(sync: content.sync, userKey: key.key).items.count == all.count + 1)
+        #expect(throws: CryptoError.self) { try store.save(change: Data("{}".utf8), key: key) }
+        #expect(cache.load(key: key) == content)
+        store.erase()
+        #expect(throws: VaultError.cancelled) { try store.save(change: added.data, key: key) }
+        #expect(try cache.keyID() == nil)
+    }
+
     @Test func aFailedFirstSignInLeavesNothing() throws {
         secrets.content.withLock { $0.refusesSession = true }
         #expect(throws: VaultError.storage) { _ = try signedIn(key()) }

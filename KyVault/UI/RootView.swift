@@ -90,13 +90,11 @@ struct LockView: View {
             }
             Spacer()
             VStack(spacing: 14) {
-                if model.needsSignIn {
-                    WideButton("Sign in again", symbol: "person.badge.key.fill") { signsIn = true }
-                } else {
-                    WideButton("Unlock with \(Presence.name)", symbol: Presence.symbol, isBusy: model.isUnlocking) {
-                        await model.unlock()
-                    }
+                WideButton("Unlock with \(Presence.name)", symbol: Presence.symbol, isBusy: model.isUnlocking) {
+                    await model.unlock()
                 }
+                // The copy on this phone can be read without it.
+                if model.needsSignIn { Button("Sign in again") { signsIn = true }.padding(.vertical, 8) }
                 Button("Sign out") { asksToSignOut = true }.padding(.vertical, 8)
             }
         }

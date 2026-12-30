@@ -275,13 +275,13 @@ enum Vectors {
         let vectors = try Vectors.load("v1"), key = try Vectors.userKey(vectors), sync = try JSON(parsing: Vectors.sync(vectors))
         let own = sync["ciphers"]!.array!.first { $0["organizationId"]?.string == nil }!
         /// Five items, some of them spoiled or missing.
-        func copy(spoiled: Set<Int> = [], gone: Set<Int> = [], kind: Int64? = nil) -> Data {
+        func copy(spoiled: Set<Int> = [], gone: Set<Int> = [], kind: Int64? = nil, key: String = "9.AAAA") -> Data {
             var answer = sync
             answer["ciphers"] = .array((0..<5).filter { !gone.contains($0) }.map {
                 var item = own
                 item["id"] = .string("item-\($0)")
                 if spoiled.contains($0) {
-                    if let kind { item["type"] = .int(kind) } else { item["key"] = .string("9.AAAA") }
+                    if let kind { item["type"] = .int(kind) } else { item["key"] = .string(key) }
                 }
                 return item
             })
@@ -294,6 +294,12 @@ enum Vectors {
         #expect(throws: VaultError.unreadable) { try take(copy(spoiled: [0, 1, 2]), over: good) }
         #expect(throws: VaultError.unreadable) { try take(copy(spoiled: [0, 1, 2]), over: two) }
         #expect(throws: VaultError.unreadable) { try take(copy(spoiled: [0, 1, 2], kind: 99), over: good) }
+        // Most under a wrong key, while the account's own key still fits: a new sign-in would not help.
+        #expect(throws: VaultError.unreadable) { try take(copy(spoiled: Set(0..<5), key: "2.AAAA|AAAA|AAAA"), over: good) }
+        #expect(throws: VaultError.otherKey) { try take(copy(spoiled: Set(0..<5), key: "2.AAAA|AAAA|AAAA"), over: nil) }
+        #expect(throws: VaultError.otherKey) {
+            try Vault(sync: copy(), userKey: VaultKey(encoded: Data.random(64)), isNew: true, replacing: good)
+        }
         // Deleting is no spoiling, and what was never readable here is no loss.
         #expect(try take(copy(gone: [0, 1, 2, 3]), over: good).items.count == 1)
         let bad = try take(copy(spoiled: [0, 1, 2]), over: nil)

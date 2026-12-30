@@ -53,6 +53,16 @@ public final class SignInStore: Sendable {
         }
     }
 
+    /// Keeps a change the server has accepted in the copy on this phone.
+    public func save(change answer: Data, key: StoredKey) throws {
+        try state.withLock { state in
+            guard case .active = state else { throw VaultError.cancelled }
+            guard let cache, var content = cache.load(key: key) else { throw VaultError.storage }
+            try content.replace(with: answer)
+            try cache.save(content, key: key)
+        }
+    }
+
     /// From here on this is the phone's sign-in. When it can't be saved, the one before (`old`) stays as it was.
     public func activate(
         _ session: Session, key: StoredKey, content: VaultCache.Content, replacing old: SignInStore?
