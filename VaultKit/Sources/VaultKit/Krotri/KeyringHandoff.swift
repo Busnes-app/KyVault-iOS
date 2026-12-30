@@ -10,7 +10,8 @@ public struct HostedVault: Equatable, Sendable {
     public static let staging = HostedVault(host: "vault.staging.krotri.app", issuer: "https://id.staging.krotri.app")
 
     public static let callbackPath = "/auth/ios/callback"
-    static let clientID = "kyvault-client"
+    /// The vault's name at Krotri's sign-in, the same on every hosted server. It is also part of what a sealed key is bound to.
+    static let clientID = "kyvault"
 
     var origin: String { "https://\(host)" }
     var redirectURI: String { origin + Self.callbackPath }

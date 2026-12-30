@@ -43,11 +43,41 @@ import Testing
         }
     }
 
+    // MARK: The address of the sign-in page
+
+    /// As the staging server wrote it on 29 December 2026, with this attempt's own values.
+    private static func authorizeURL(
+        _ issuer: String, client: String = "kyvault", state: String, challenge: String, nonce: String, key: String,
+        prompt: String = "login"
+    ) -> String {
+        "\(issuer)/oauth/authorize?response_type=code&client_id=\(client)&state=\(state)"
+            + "&redirect_uri=https%3A%2F%2Fvault.staging.krotri.app%2Fauth%2Fios%2Fcallback&scope=openid+email+profile"
+            + "&code_challenge=\(challenge)&code_challenge_method=S256&nonce=\(nonce)&keyring_pk=\(key)"
+            + "&prompt=\(prompt)&max_age=0"
+    }
+
+    @Test func acceptsOnlyTheVaultsOwnSignIn() throws {
+        let attempt = try KeyringAttempt(
+            vault: .staging, seed: Data(repeating: 7, count: 32), state: Data(repeating: 1, count: 32).base64URL,
+            verifier: Data(repeating: 2, count: 32).base64URL, vaultVerifier: Data(repeating: 3, count: 32).base64URL
+        )
+        func nonce(client: String, prompt: String = "login") -> String? {
+            KeyringHandoff.checkAuthorizeURL(Self.authorizeURL(
+                "https://id.staging.krotri.app", client: client, state: attempt.state,
+                challenge: "bB1ju9q0N8VDaMu9iIaohqea2XcpfiZe6_H19fAVM7k", nonce: "0J-Du2-YzX5TXMJeCHF0Wg", key: attempt.publicKey,
+                prompt: prompt
+            ), attempt: attempt)?.nonce
+        }
+        #expect(nonce(client: "kyvault") == "0J-Du2-YzX5TXMJeCHF0Wg")
+        #expect(nonce(client: "kyvault", prompt: "none") == nil)
+        for other in ["", "kydrive", "kyvault-client", "KyVault"] { #expect(nonce(client: other) == nil) }
+    }
+
     // MARK: The whole sign-in, against a server and a sign-in page made here
 
     private enum Trick: CaseIterable {
         case none, otherState, otherNonce, otherPerson, otherVersion, otherAuthorizeHost, duplicateParameter, noKey, noKeyButDelivered
-        case shortLivedToken
+        case otherClient, sealedForOtherClient, shortLivedToken
     }
 
     private final class Box: @unchecked Sendable { var start: JSON = .null; var pk = "" }
@@ -55,10 +85,10 @@ import Testing
     private func signIn(_ trick: Trick) async throws -> (Session, VaultKey, VaultKey) {
         let vault = HostedVault.staging, userKey = try VaultKey(encoded: Data.random(64)), subkey = try Data.random(32), box = Box()
         let ring = "26142ca4-a93c-4dc3-b314-dad35b7fb82f"
-        @Sendable func binding(_ user: String, _ nonce: String) -> JSON {
+        @Sendable func binding(_ user: String, _ nonce: String, client: String = "kyvault") -> JSON {
             .object([
                 "handoff_expected": .bool(true), "issuer": .string(vault.issuer), "org_id": .string("org-1"),
-                "user_id": .string(user), "client_id": .string("kyvault-client"), "redirect_uri": .string(vault.redirectURI),
+                "user_id": .string(user), "client_id": .string(client), "redirect_uri": .string(vault.redirectURI),
                 "code": .string("krotri-code"), "nonce": .string(nonce), "keyring_pk": .string(box.pk),
                 "delivered": .bool(trick != .noKey),
             ])
@@ -70,10 +100,9 @@ import Testing
                 box.start = body
                 box.pk = body["keyring_pk"]!.string!
                 let issuer = trick == .otherAuthorizeHost ? "https://id.example.test" : vault.issuer
-                var address = "\(issuer)/oauth/authorize?response_type=code&client_id=kyvault-client&nonce=n1"
-                address += "&redirect_uri=" + vault.redirectURI.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
-                address += "&state=\(body["state"]!.string!)&code_challenge=\(body["code_challenge"]!.string!)"
-                address += "&code_challenge_method=S256&keyring_pk=\(box.pk)"
+                let address = Self.authorizeURL(
+                    issuer, state: body["state"]!.string!, challenge: body["code_challenge"]!.string!, nonce: "n1", key: box.pk
+                )
                 return reply(200, .object(["authorize_url": .string(address), "redirect_uri": .string(vault.redirectURI)]))
             case "/identity/connect/native/exchange":
                 #expect(KeyringAttempt.challenge(body["code_verifier"]!.string!) == box.start["code_challenge"]?.string)
@@ -85,7 +114,9 @@ import Testing
                     "refresh_token": .string(isFirst ? "r" : "r2"),
                 ]))
             case "/api/tenancy/keyring/binding":
-                return reply(200, binding("alice", trick == .otherNonce ? "n2" : "n1"))
+                return reply(200, binding(
+                    "alice", trick == .otherNonce ? "n2" : "n1", client: trick == .otherClient ? "kydrive" : "kyvault"
+                ))
             case "/api/tenancy/keyring":
                 let own = try JSONDecoder().decode(KeyringBinding.self, from: binding("alice", "n1").data)
                 let info = KeyringHandoff.wrapInfo(own, 3)
@@ -107,7 +138,9 @@ import Testing
             if trick == .noKey || trick == .noKeyButDelivered { return URL(string: back)! }
             let version: UInt32 = trick == .otherVersion ? 2 : 3
             let named = try JSONDecoder().decode(
-                KeyringBinding.self, from: binding(trick == .otherPerson ? "mallory" : "alice", "n1").data
+                KeyringBinding.self, from: binding(
+                    trick == .otherPerson ? "mallory" : "alice", "n1", client: trick == .sealedForOtherClient ? "kydrive" : "kyvault"
+                ).data
             )
             let transcript = KeyringHandoff.transcript([
                 .text("ky-keyring/1"), .text("handoff-xwing/2"), .text(named.issuer), .text(named.orgID), .text(named.userID),
