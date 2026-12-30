@@ -89,13 +89,17 @@ import Testing
 
     private enum Trick: CaseIterable {
         case none, otherState, otherNonce, otherPerson, otherVersion, otherAuthorizeHost, duplicateParameter, noKey, noKeyButDelivered
-        case otherClient, sealedForOtherClient, shortLivedToken
+        case otherClient, sealedForOtherClient, shortLivedToken, noVault, keyringRefused
     }
 
-    private final class Box: @unchecked Sendable { var start: JSON = .null; var pk = "" }
+    private final class Box: @unchecked Sendable { var start: JSON = .null; var pk = ""; var hasVault = true }
+
+    private final class Last: @unchecked Sendable { weak var signIn: KrotriSignIn? }
+    private let last = Last()
 
     private func signIn(_ trick: Trick) async throws -> (Session, VaultKey, VaultKey) {
         let vault = HostedVault.staging, userKey = try VaultKey(encoded: Data.random(64)), subkey = try Data.random(32), box = Box()
+        box.hasVault = trick != .noVault
         let ring = "26142ca4-a93c-4dc3-b314-dad35b7fb82f"
         @Sendable func binding(_ user: String, _ nonce: String, client: String = "kyvault") -> JSON {
             .object([
@@ -130,6 +134,8 @@ import Testing
                     "alice", trick == .otherNonce ? "n2" : "n1", client: trick == .otherClient ? "kydrive" : "kyvault"
                 ))
             case "/api/tenancy/keyring":
+                if trick == .keyringRefused { return reply(403, .object(["message": .string("Not allowed here.")])) }
+                if !box.hasVault { return reply(404, .object(["message": .string("No wrap")])) }
                 let own = try JSONDecoder().decode(KeyringBinding.self, from: binding("alice", "n1").data)
                 let info = KeyringHandoff.wrapInfo(own, 3)
                 let sealed = try AES.GCM.seal(userKey.encoded, using: KeyringHandoff.wrapKey(subkey, info), authenticating: info)
@@ -140,9 +146,8 @@ import Testing
             default: return reply(404)
             }
         }
-        let (session, key) = try await KrotriSignIn(
-            vault: vault, phone: PhoneInfo(id: "d", name: "iPhone"), transport: server.transport
-        ).signIn { page in
+        let signIn = KrotriSignIn(vault: vault, phone: PhoneInfo(id: "d", name: "iPhone"), transport: server.transport)
+        let openPage: @Sendable (URL) async throws -> URL = { page in
             #expect(page.host() == "id.staging.krotri.app")
             let state = trick == .otherState ? "other" : box.start["state"]!.string!
             var back = "\(vault.redirectURI)?code=krotri-code&state=\(state)"
@@ -168,6 +173,17 @@ import Testing
             let packet = Data([1]) + sender.encapsulatedKey + (try sender.seal(subkey, authenticating: transcript))
             return URL(string: back + "#kh=\(packet.base64URL)&kh_pk=xwing:1&kh_kv=\(version)&kh_rv=\(ring)")!
         }
+        last.signIn = signIn
+        guard trick == .noVault else {
+            let (session, key) = try await signIn.signIn(openPage: openPage)
+            return (session, key, userKey)
+        }
+        await #expect(throws: VaultError.noVault) { _ = try await signIn.signIn(openPage: openPage) }
+        #expect(await signIn.step == "keyring 404")
+        await #expect(throws: VaultError.noVault) { _ = try await signIn.openVault() }
+        box.hasVault = true
+        let (session, key) = try await signIn.openVault()
+        #expect(server.count("/identity/connect/native/start") == 1 && server.count("/identity/connect/token") == 1)
         return (session, key, userKey)
     }
 
@@ -177,12 +193,33 @@ import Testing
         #expect(session.isKrotri && session.refreshToken == "r" && session.server.origin == "https://vault.staging.krotri.app")
     }
 
+    /// A new account: once its vault is set up in a browser, the same sign-in goes on.
+    @Test func waitsForTheVault() async throws {
+        let (session, key, expected) = try await signIn(.noVault)
+        #expect(key.encoded == expected.encoded && session.isKrotri)
+    }
+
+    /// The key and the tokens leave the memory with the sign-in, finished or not.
+    @Test(arguments: [Trick.none, .noVault, .keyringRefused])
+    private func leavesNothingInMemory(_ trick: Trick) async {
+        _ = try? await signIn(trick)
+        #expect(last.signIn == nil)
+    }
+
+    @Test func saysWhatIsMissing() async {
+        await #expect(throws: VaultError.noKeyring) { _ = try await signIn(.noKey) }
+        await #expect(throws: VaultError.refused("Not allowed here.")) { _ = try await signIn(.keyringRefused) }
+        await #expect(throws: VaultError.unfinished) {
+            _ = try await KrotriSignIn(vault: .staging, phone: PhoneInfo(id: "d", name: "iPhone")) { _ in reply(404) }.openVault()
+        }
+    }
+
     /// Tokens renewed on the way are the ones that count.
     @Test func keepsTheNewestTokens() async throws {
         #expect(try await signIn(.shortLivedToken).0.refreshToken == "r2")
     }
 
-    @Test(arguments: Trick.allCases.filter { $0 != .none && $0 != .shortLivedToken })
+    @Test(arguments: Trick.allCases.filter { ![.none, .shortLivedToken, .noVault].contains($0) })
     private func refusesWhatIsNotItsOwn(_ trick: Trick) async {
         await #expect(throws: (any Error).self) { _ = try await signIn(trick) }
     }
