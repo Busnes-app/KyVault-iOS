@@ -39,7 +39,7 @@ anybody can get a site, which keeps a login from being offered to strangers.
 ## Not there yet
 
 - Sign-in with a Krotri account needs a server that knows this app. A new Krotri account also has to be opened in the web
-  vault once, which creates its keys
+  vault once, which creates its keys. The app says so, waits, and goes on without a second sign-in
 - Attachments are counted but can't be opened
 - No passkeys and no Sends
 - In the simulator, iOS can't say whether AutoFill is on or show names above the keyboard. The *Passwords* button there works

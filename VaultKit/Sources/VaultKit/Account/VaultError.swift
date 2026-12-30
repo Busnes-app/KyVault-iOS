@@ -21,7 +21,12 @@ public enum VaultError: Error, Equatable {
     /// The server asks for less than at the sign-in before.
     case weakerKDF
     case changedElsewhere
+    /// The Krotri account has no vault yet.
+    case noVault
+    /// The sign-in page gave this phone no key.
     case noKeyring
+    /// The vault is locked with another version of the account's key than this phone was given.
+    case oldKeyring
     case otherAccount
     /// The server's vault is encrypted with another key than this phone holds.
     case otherKey
@@ -62,7 +67,9 @@ extension VaultError: LocalizedError {
             This item was changed somewhere else, so your changes were not saved. Close it, look at the new version and \
             edit that.
             """
-        case .noKeyring: "Open your vault in a browser once to set it up, then sign in here again."
+        case .noVault: "Your vault isn't set up yet. Open it in a browser once, then come back."
+        case .noKeyring: "You signed in without your encryption key, and the vault can't open without it. Try again."
+        case .oldKeyring: "Your encryption key was changed. Open your vault in a browser once, then sign in here again."
         case .otherAccount: "The server answered for another account. Sign out and sign in again."
         case .otherKey: """
             The vault on the server is encrypted with another key, so the copy on this phone was left as it was. Sign in \

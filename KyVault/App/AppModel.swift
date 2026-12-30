@@ -1,3 +1,4 @@
+import OSLog
 import SwiftUI
 import UIKit
 import VaultKit
@@ -38,6 +39,7 @@ final class AppModel {
     @ObservationIgnored private var idleSince: ContinuousClock.Instant?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     private let http = HTTPClient()
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Vault", category: "sign-in")
 
     var transport: Transport { { [http] in try await http.send($0) } }
     var phone: PhoneInfo { PhoneInfo(id: Preference.thisDevice, name: UIDevice.current.name) }
@@ -196,6 +198,23 @@ final class AppModel {
         open(vault, key: key, content: content)
     }
 
+    /// A sign-in with a Krotri account. Only closing the page or the Face ID question ends it without a word.
+    func finish(_ signIn: KrotriSignIn, _ work: () async throws -> (Session, VaultKey)) async throws {
+        var signedIn = false
+        do {
+            let result = try await work()
+            signedIn = true
+            try await finishSignIn(result)
+        } catch VaultError.noVault { throw VaultError.noVault } catch {
+            let refused = error as? PageRefused
+            let last = await signIn.step
+            let step = signedIn ? "sync" : refused.map { "page, \($0.reason)" } ?? last
+            Self.log.error("Krotri sign-in ended at: \(signedIn ? "sync" : last, privacy: .public) \(refused?.code ?? "", privacy: .public)")
+            if error as? VaultError == .cancelled, step == "page" || account != nil { throw VaultError.cancelled }
+            throw SignInProblem(text: message(refused != nil || error as? VaultError == .cancelled ? VaultError.unfinished : error), step: step)
+        }
+    }
+
     func signOut() { erase(nil) }
 
     private func erase(_ reason: String?) {
@@ -294,7 +313,8 @@ final class AppModel {
     }
 
     func message(_ error: any Error) -> String {
-        (error as? VaultError)?.localizedDescription ?? "The answer from the server could not be read. Update the app or try again."
+        if let problem = error as? SignInProblem { return "\(problem.text)\n\nStep: \(problem.step)" }
+        return (error as? VaultError)?.localizedDescription ?? "The answer from the server could not be read. Update the app or try again."
     }
 
     // MARK: Changes
@@ -384,4 +404,10 @@ final class AppModel {
             if !Task.isCancelled { toast = nil }
         }
     }
+}
+
+/// What went wrong and where, for somebody to pass on.
+private struct SignInProblem: Error {
+    let text: String
+    let step: String
 }

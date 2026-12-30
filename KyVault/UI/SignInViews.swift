@@ -29,17 +29,73 @@ private struct KrotriButton: View {
     @Environment(AppModel.self) private var model
     @State private var web = WebSignIn()
     @State private var problem: String?
+    @State private var waiting: WaitingSignIn?
 
     var body: some View {
         WideButton("Sign in with Krotri") {
             let vault = HostedVault.current, web = web
+            let signIn = KrotriSignIn(vault: vault, phone: model.phone, transport: model.transport)
             do {
-                let signIn = KrotriSignIn(vault: vault, phone: model.phone, transport: model.transport)
-                try await model.finishSignIn(try await signIn.signIn { try await web.open($0, host: vault.host) })
-            } catch VaultError.cancelled {
+                try await model.finish(signIn) { try await signIn.signIn { try await web.open($0, host: vault.host) } }
+            } catch VaultError.noVault { waiting = WaitingSignIn(signIn: signIn) } catch VaultError.cancelled {
             } catch { problem = model.message(error) }
         }
         .problemAlert($problem)
+        .sheet(item: $waiting) { NoVaultView(signIn: $0.signIn) }
+    }
+}
+
+private struct WaitingSignIn: Identifiable {
+    let id = UUID()
+    let signIn: KrotriSignIn
+}
+
+/// A new Krotri account: only the web vault can create the first keys. The sign-in waits here, so it needs no repeat.
+private struct NoVaultView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let signIn: KrotriSignIn
+    @State private var isStillMissing = false
+    @State private var problem: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Spacer()
+                BrandMark(size: 88)
+                Text("Your vault isn't set up yet").font(AppFont.ui(.title2, weight: .bold)).padding(.top, 24)
+                Text("You're signed in. Open Krotri Vault in a browser once to set it up, then come back here and continue.")
+                    .foregroundStyle(.secondary).padding(.top, 8)
+                if isStillMissing {
+                    Label("There is still no vault. Finish the setup in the browser first.", systemImage: "exclamationmark.circle")
+                        .padding(.top, 20)
+                }
+                Spacer()
+                VStack(spacing: 14) {
+                    WideButton("Continue") { await goOn() }
+                    Link("Open in browser", destination: URL(string: "https://\(HostedVault.current.host)")!).padding(.vertical, 8)
+                }
+            }
+            .multilineTextAlignment(.center)
+            .padding(24)
+            .frame(maxWidth: 460)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.themeBackground)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel", role: .cancel) { dismiss() } } }
+        }
+        .interactiveDismissDisabled()
+        .problemAlert($problem)
+    }
+
+    private func goOn() async {
+        do {
+            try await model.finish(signIn) { try await signIn.openVault() }
+            dismiss()
+        } catch VaultError.noVault {
+            isStillMissing = true
+            AccessibilityNotification.Announcement("There is still no vault.").post()
+        } catch VaultError.cancelled {
+        } catch { problem = model.message(error) }
     }
 }
 
