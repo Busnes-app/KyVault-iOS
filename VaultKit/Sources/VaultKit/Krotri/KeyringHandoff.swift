@@ -15,6 +15,12 @@ public struct HostedVault: Equatable, Sendable {
 
     var origin: String { "https://\(host)" }
     var redirectURI: String { origin + Self.callbackPath }
+
+    /// False for the hosted server of the other build. Every other server is the person's own choice.
+    public func allows(_ server: ServerAddress) -> Bool {
+        let host = URLComponents(string: server.origin)?.host?.lowercased().trimmingCharacters(in: ["."])
+        return ![Self.production, .staging].contains { $0 != self && $0.host == host }
+    }
 }
 
 /// One sign-in attempt's own secrets, in memory only.

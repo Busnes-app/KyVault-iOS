@@ -165,7 +165,12 @@ final class AppModel {
         let keeper = SignInStore(AppGroup.keychain, cache: AppGroup.cache, isStored: false)
         let api = VaultAPI(session: signedIn.session, transport: transport) { try keeper.save($0) }
         let revision = try await api.revision(), data = try await api.sync(), key = StoredKey(key: signedIn.key)
-        let vault = try await Task.detached { try Vault(sync: data, userKey: key.key, isNew: true) }.value
+        var old = vault
+        // Signing in again from the lock screen: the same key opens the copy on this phone.
+        if old == nil, account != nil, let id = try? AppGroup.cache?.keyID() {
+            old = await OfflineVault.open(StoredKey(id: id, key: signedIn.key))?.vault
+        }
+        let vault = try await Task.detached { [old] in try Vault(sync: data, userKey: key.key, isNew: true, replacing: old) }.value
         try await api.claim(userID: vault.userID, email: vault.email)
         if let known = account?.userID, known != vault.userID { throw VaultError.otherAccount }
         guard mine == generation else { throw VaultError.cancelled }
@@ -204,8 +209,8 @@ final class AppModel {
         guard let api else { return nil }
         // Asked first: a change made during the sync then brings another one.
         let revision = try await api.revision()
-        let data = try await api.sync()
-        let vault = try await Task.detached { try Vault(sync: data, userKey: key.key, isNew: true) }.value
+        let data = try await api.sync(), old = vault
+        let vault = try await Task.detached { try Vault(sync: data, userKey: key.key, isNew: true, replacing: old) }.value
         try await api.claim(userID: vault.userID, email: vault.email)
         return (vault, VaultCache.Content(sync: data, revision: revision))
     }
@@ -248,6 +253,7 @@ final class AppModel {
         case .signInAgain, .otherKey:
             needsSignIn = true
             if tell { problem = message(error) }
+        case .unreadable: problem = message(error)
         case .changedElsewhere:
             problem = message(error)
             Task { await sync(force: true) }

@@ -270,6 +270,37 @@ enum Vectors {
         _ = try Vault(sync: answer.data, userKey: other, isNew: true)
     }
 
+    /// The copy on the phone stays when the server's makes most items unreadable, a few of them at a time or all at once.
+    @Test func aReadableCopyIsNotSpoiled() throws {
+        let vectors = try Vectors.load("v1"), key = try Vectors.userKey(vectors), sync = try JSON(parsing: Vectors.sync(vectors))
+        let own = sync["ciphers"]!.array!.first { $0["organizationId"]?.string == nil }!
+        /// Five items, some of them spoiled or missing.
+        func copy(spoiled: Set<Int> = [], gone: Set<Int> = [], kind: Int64? = nil) -> Data {
+            var answer = sync
+            answer["ciphers"] = .array((0..<5).filter { !gone.contains($0) }.map {
+                var item = own
+                item["id"] = .string("item-\($0)")
+                if spoiled.contains($0) {
+                    if let kind { item["type"] = .int(kind) } else { item["key"] = .string("9.AAAA") }
+                }
+                return item
+            })
+            return answer.data
+        }
+        func take(_ new: Data, over old: Vault?) throws -> Vault { try Vault(sync: new, userKey: key, isNew: true, replacing: old) }
+
+        let good = try take(copy(), over: nil), two = try take(copy(spoiled: [0, 1]), over: good)
+        #expect(two.items.count { $0.content == nil } == 2)
+        #expect(throws: VaultError.unreadable) { try take(copy(spoiled: [0, 1, 2]), over: good) }
+        #expect(throws: VaultError.unreadable) { try take(copy(spoiled: [0, 1, 2]), over: two) }
+        #expect(throws: VaultError.unreadable) { try take(copy(spoiled: [0, 1, 2], kind: 99), over: good) }
+        // Deleting is no spoiling, and what was never readable here is no loss.
+        #expect(try take(copy(gone: [0, 1, 2, 3]), over: good).items.count == 1)
+        let bad = try take(copy(spoiled: [0, 1, 2]), over: nil)
+        _ = try take(copy(spoiled: [0, 1, 2]), over: bad)
+        _ = try take(copy(), over: bad)
+    }
+
     /// With organization items only, a copy that opens none of them is refused, whatever the reason.
     @Test func aSharedVaultNeedsItsOrganizationKey() throws {
         let vectors = try Vectors.load("v1"), key = try Vectors.userKey(vectors)

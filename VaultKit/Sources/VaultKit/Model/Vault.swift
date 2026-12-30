@@ -73,7 +73,8 @@ public struct Vault: Sendable {
 
     /// `isNew`: this comes from the server and is about to replace the copy on this phone. It is refused when most of it
     /// is encrypted with another key, so that a readable copy never gives way to one nobody can read here.
-    public init(sync: Data, userKey: VaultKey, isNew: Bool = false) throws {
+    /// `old`: the opened copy it would replace.
+    public init(sync: Data, userKey: VaultKey, isNew: Bool = false, replacing old: Vault? = nil) throws {
         let answer = try JSON(parsing: sync)
         guard let profile = answer["profile"], let id = profile["id"]?.string, let ciphers = answer["ciphers"]?.array
         else { throw CryptoError.malformed }
@@ -104,7 +105,16 @@ public struct Vault: Sendable {
             items.append(item)
             raw[item.id] = cipher
         }
+        if let old, spoils(old, count: ciphers.count, ids: Set(ciphers.compactMap { $0["id"]?.string })) { throw VaultError.unreadable }
         sort()
+    }
+
+    /// True when items that could be read in the old copy no longer can, and most of the new one can't be read either. A few
+    /// such items may be in a newer format; they are no reason to stop syncing. Items that are gone count as deleted.
+    private func spoils(_ old: Vault, count: Int, ids: Set<String>) -> Bool {
+        let readable = Set(items.filter { $0.content != nil }.map(\.id))
+        let isWorse = old.items.contains { $0.content != nil && ids.contains($0.id) && !readable.contains($0.id) }
+        return isWorse && readable.count * 2 < count
     }
 
     /// Asks the outermost value of each entry, so an item format this app does not know says nothing about the key. Single

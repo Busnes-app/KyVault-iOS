@@ -185,6 +185,7 @@ struct ServerSignInView: View {
                 result = try await signIn.finish((way, code))
             } else {
                 guard let address = ServerAddress(typed: server) else { throw VaultError.notAVault }
+                guard HostedVault.current.allows(address) else { throw VaultError.otherBuild }
                 let signIn = PasswordSignIn(
                     server: address, email: email, phone: model.phone, earlier: model.account, transport: model.transport
                 )

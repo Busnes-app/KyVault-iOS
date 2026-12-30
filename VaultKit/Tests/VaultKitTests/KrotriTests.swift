@@ -73,6 +73,18 @@ import Testing
         for other in ["", "kydrive", "kyvault-client", "KyVault"] { #expect(nonce(client: other) == nil) }
     }
 
+    @Test func staysAwayFromTheOtherBuildsServer() throws {
+        func allows(_ vault: HostedVault, _ typed: String) throws -> Bool { vault.allows(try #require(ServerAddress(typed: typed))) }
+        for (own, other) in [(HostedVault.staging, HostedVault.production), (.production, .staging)] {
+            #expect(try allows(own, own.host) && allows(own, "vault.example.org") && allows(own, "\(other.host).example.org"))
+            // An address that can't be read at all is refused before.
+            for typed in [other.host, other.host.uppercased(), other.host + ".", "https://\(other.host):443/", other.host + "/vault",
+                          other.host.replacing(".", with: "\u{3002}"), other.host.replacing("v", with: "%76")] {
+                #expect(ServerAddress(typed: typed).map(own.allows) != true, "\(typed)")
+            }
+        }
+    }
+
     // MARK: The whole sign-in, against a server and a sign-in page made here
 
     private enum Trick: CaseIterable {
@@ -137,9 +149,11 @@ import Testing
             if trick == .duplicateParameter { back += "&code=other" }
             if trick == .noKey || trick == .noKeyButDelivered { return URL(string: back)! }
             let version: UInt32 = trick == .otherVersion ? 2 : 3
+            // For another nonce or client the seal fits the server's answer, so only the comparison with this attempt refuses it.
             let named = try JSONDecoder().decode(
                 KeyringBinding.self, from: binding(
-                    trick == .otherPerson ? "mallory" : "alice", "n1", client: trick == .sealedForOtherClient ? "kydrive" : "kyvault"
+                    trick == .otherPerson ? "mallory" : "alice", trick == .otherNonce ? "n2" : "n1",
+                    client: [.otherClient, .sealedForOtherClient].contains(trick) ? "kydrive" : "kyvault"
                 ).data
             )
             let transcript = KeyringHandoff.transcript([
