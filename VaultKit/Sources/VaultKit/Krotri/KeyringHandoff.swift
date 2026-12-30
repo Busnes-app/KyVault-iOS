@@ -10,10 +10,17 @@ public struct HostedVault: Equatable, Sendable {
     public static let staging = HostedVault(host: "vault.staging.krotri.app", issuer: "https://id.staging.krotri.app")
 
     public static let callbackPath = "/auth/ios/callback"
-    static let clientID = "kyvault-client"
+    /// The vault's name at Krotri's sign-in, the same on every hosted server. It is also part of what a sealed key is bound to.
+    static let clientID = "kyvault"
 
     var origin: String { "https://\(host)" }
     var redirectURI: String { origin + Self.callbackPath }
+
+    /// False for the hosted server of the other build. Every other server is the person's own choice.
+    public func allows(_ server: ServerAddress) -> Bool {
+        let host = URLComponents(string: server.origin)?.host?.lowercased().trimmingCharacters(in: ["."])
+        return ![Self.production, .staging].contains { $0 != self && $0.host == host }
+    }
 }
 
 /// One sign-in attempt's own secrets, in memory only.

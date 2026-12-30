@@ -87,6 +87,64 @@ private final class FakeSecrets: PhoneSecrets {
         #expect(opened == "three" && secrets.token == "three")
     }
 
+    /// A change the server took must be here after locking, even when no sync brings it.
+    @Test func anAcceptedChangeStays() throws {
+        let vectors = try Vectors.load("v1"), key = StoredKey(key: try Vectors.userKey(vectors)), store = try signedIn(key)
+        let sync = try Vectors.sync(vectors), all = try JSON(parsing: sync)["ciphers"]!.array!
+        try store.save(.init(sync: sync, revision: 7), key: key)
+        var changed = all[0], added = all[0]
+        changed["favorite"] = .bool(changed["favorite"]?.bool != true)
+        added["id"] = .string("new")
+        for answer in [changed, added] { try store.save(change: answer.data, key: key) }
+        let content = try #require(cache.load(key: key)), after = try JSON(parsing: content.sync)["ciphers"]!.array!
+        #expect(content.revision == 7 && after.count == all.count + 1)
+        #expect(after.contains(changed) && after.contains(added) && !after.contains(all[0]) && after.contains(all[1]))
+        #expect(try Vault(sync: content.sync, userKey: key.key).items.count == all.count + 1)
+        #expect(throws: CryptoError.self) { try store.save(change: Data("{}".utf8), key: key) }
+        #expect(cache.load(key: key) == content)
+        store.erase()
+        #expect(throws: VaultError.cancelled) { try store.save(change: added.data, key: key) }
+        #expect(try cache.keyID() == nil)
+    }
+
+    /// An answer this phone can't read never takes the place of an item it can read, whether the vault is open or locked.
+    @Test(arguments: ["key", "type"]) func anUnreadableAnswerChangesNothing(_ spoiled: String) throws {
+        let vectors = try Vectors.load("v1"), key = StoredKey(key: try Vectors.userKey(vectors)), store = try signedIn(key)
+        var sync = try JSON(parsing: Vectors.sync(vectors))
+        let item = sync["ciphers"]!.array!.first { $0["organizationId"]?.string == nil }!
+        sync["ciphers"] = .array([item])
+        try store.save(.init(sync: sync.data, revision: 7), key: key)
+        let before = try #require(cache.load(key: key))
+        var open = try Vault(sync: before.sync, userKey: key.key)
+        let items = open.items
+        #expect(items.count == 1 && items[0].content != nil)
+
+        var answer = item
+        answer[spoiled] = spoiled == "key" ? .string("9.AAAA") : .int(99)
+        #expect(throws: VaultError.unreadable) { try open.replace(with: answer.data) }
+        #expect(open.items == items)
+        #expect(throws: VaultError.unreadable) { try store.save(change: answer.data, key: key) }
+        // The full sync that follows is refused as well.
+        sync["ciphers"] = .array([answer])
+        #expect(throws: VaultError.unreadable) { try Vault(sync: sync.data, userKey: key.key, isNew: true, replacing: open) }
+        #expect(cache.load(key: key) == before)
+        #expect(try Vault(sync: #require(cache.load(key: key)).sync, userKey: key.key).items == items)
+    }
+
+    /// An item in a newer format can still be moved or made a favourite.
+    @Test func anItemThatWasNeverReadableMayChange() throws {
+        let vectors = try Vectors.load("v1"), key = StoredKey(key: try Vectors.userKey(vectors)), store = try signedIn(key)
+        var sync = try JSON(parsing: Vectors.sync(vectors)), item = sync["ciphers"]!.array![0]
+        item["key"] = .string("9.AAAA")
+        item["favorite"] = .bool(false)
+        sync["ciphers"] = .array([item])
+        try store.save(.init(sync: sync.data, revision: 7), key: key)
+        item["favorite"] = .bool(true)
+        try store.save(change: item.data, key: key)
+        let after = try Vault(sync: #require(cache.load(key: key)).sync, userKey: key.key).items
+        #expect(after.count == 1 && after[0].isFavorite && after[0].content == nil)
+    }
+
     @Test func aFailedFirstSignInLeavesNothing() throws {
         secrets.content.withLock { $0.refusesSession = true }
         #expect(throws: VaultError.storage) { _ = try signedIn(key()) }

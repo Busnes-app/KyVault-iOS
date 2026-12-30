@@ -25,6 +25,10 @@ public enum VaultError: Error, Equatable {
     case otherAccount
     /// The server's vault is encrypted with another key than this phone holds.
     case otherKey
+    /// Most of the server's vault can't be read here, though the copy on this phone can.
+    case unreadable
+    /// A Krotri server that belongs to another build of this app.
+    case otherBuild
     case unfinished
     case noPasscode
     case cancelled
@@ -42,6 +46,8 @@ extension VaultError: LocalizedError {
             ways.isEmpty
                 ? "This account uses a second step this app can't do yet. Add an authenticator app or email code in the web vault."
                 : "Enter your verification code."
+        case .unreadable: "This app can't read what the server sent, so it kept the copy on this phone. Update the app."
+        case .otherBuild: "This app can't sign in to this server."
         case .signInAgain: "Your sign-in has ended. Sign in again to sync. Your vault stays on this phone."
         case .deviceRemoved: "This phone was removed from the account, so its copy of the vault was erased."
         case .weakKDF: """

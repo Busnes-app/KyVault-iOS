@@ -29,6 +29,10 @@ final class AppModel {
     /// Changes with every lock and sign-out, so that late answers find nothing to change.
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var syncAgain = false
+    /// How many changes the server has accepted. An answer asked for before the last one may lack it.
+    @ObservationIgnored private var accepted = 0
+    /// The last write to the copy on this phone. The next one waits for it.
+    @ObservationIgnored private var writing: Task<Void, any Error>?
     @ObservationIgnored private var leftAt: ContinuousClock.Instant?
     /// Since when the open vault has not been in use: Control Center and calls cover the app without it leaving the screen.
     @ObservationIgnored private var idleSince: ContinuousClock.Instant?
@@ -71,7 +75,9 @@ final class AppModel {
         let keeper = SignInStore(AppGroup.keychain, cache: AppGroup.cache, isStored: true)
         self.keeper = keeper
         account = session
-        api = VaultAPI(session: session, transport: transport) { try keeper.save($0) }
+        // A session on the other build's server is not used. The copy on this phone stays readable.
+        api = HostedVault.current.allows(session.server)
+            ? VaultAPI(session: session, transport: transport) { try keeper.save($0) } : nil
     }
 
     func unlock() async {
@@ -91,7 +97,8 @@ final class AppModel {
                 open(vault, key: key, content: content)
                 Task { await sync() }
             } else {
-                guard let (vault, content) = try await fetch(key), mine == generation else { return }
+                let (vault, content) = try await fetch(key)
+                guard mine == generation else { return }
                 try keeper?.save(content, key: key)
                 open(vault, key: key, content: content)
             }
@@ -162,16 +169,23 @@ final class AppModel {
     func finishSignIn(_ signedIn: (session: Session, key: VaultKey)) async throws {
         guard Presence.phoneHasPasscode else { throw VaultError.noPasscode }
         let mine = generation
+        var old = self.vault
+        // Locked in the meantime: the copy on this phone is opened with its own key, to compare the new one with it.
+        if old == nil, account != nil, try AppGroup.cache?.keyID() != nil {
+            let context = try await Presence.check("Unlock your vault")
+            defer { context.invalidate() }
+            if let key = try await OfflineVault.key(context) { old = await OfflineVault.open(key)?.vault }
+        }
         let keeper = SignInStore(AppGroup.keychain, cache: AppGroup.cache, isStored: false)
         let api = VaultAPI(session: signedIn.session, transport: transport) { try keeper.save($0) }
-        let revision = try await api.revision(), data = try await api.sync(), key = StoredKey(key: signedIn.key)
-        let vault = try await Task.detached { try Vault(sync: data, userKey: key.key, isNew: true) }.value
-        try await api.claim(userID: vault.userID, email: vault.email)
+        let key = StoredKey(key: signedIn.key)
+        let (vault, content, session) = try await current { [old] in
+            let (vault, content) = try await Self.fetch(api, key: key, old: old)
+            return (vault, content, await api.session)
+        }
         if let known = account?.userID, known != vault.userID { throw VaultError.otherAccount }
         guard mine == generation else { throw VaultError.cancelled }
 
-        let content = VaultCache.Content(sync: data, revision: revision)
-        let session = await api.session
         try keeper.activate(session, key: key, content: content, replacing: self.keeper)
         self.api = api
         self.keeper = keeper
@@ -200,25 +214,47 @@ final class AppModel {
 
     // MARK: Syncing
 
-    private func fetch(_ key: StoredKey) async throws -> (Vault, VaultCache.Content)? {
-        guard let api else { return nil }
+    private func fetch(_ key: StoredKey) async throws -> (Vault, VaultCache.Content) {
+        guard let api else { throw VaultError.otherBuild }
+        return try await current { try await Self.fetch(api, key: key, old: self.vault) }
+    }
+
+    /// Asks again when the server has accepted a change from this phone meanwhile.
+    private func current<Answer>(_ ask: () async throws -> Answer) async throws -> Answer {
+        while true {
+            let before = accepted, answer = try await ask()
+            if before == accepted { return answer }
+        }
+    }
+
+    private static func fetch(_ api: VaultAPI, key: StoredKey, old: Vault?) async throws -> (Vault, VaultCache.Content) {
         // Asked first: a change made during the sync then brings another one.
-        let revision = try await api.revision()
-        let data = try await api.sync()
-        let vault = try await Task.detached { try Vault(sync: data, userKey: key.key, isNew: true) }.value
+        let revision = try await api.revision(), data = try await api.sync()
+        let vault = try await Task.detached { try Vault(sync: data, userKey: key.key, isNew: true, replacing: old) }.value
         try await api.claim(userID: vault.userID, email: vault.email)
         return (vault, VaultCache.Content(sync: data, revision: revision))
     }
 
+    /// Writes to the copy on this phone, in the order of the calls.
+    private func write(_ work: @escaping @Sendable () throws -> Void) async throws {
+        let task = Task.detached { [writing] in
+            _ = await writing?.result
+            try work()
+        }
+        writing = task
+        try await task.value
+    }
+
     /// `asked`: the person wants to know how it went.
     func sync(asked: Bool = false, force: Bool = false) async {
-        guard phase == .open, let key, let api, let keeper else { return }
+        guard phase == .open, let key, let keeper else { return }
         guard !isSyncing else { return syncAgain = syncAgain || force }
         let mine = generation
         isSyncing = true
         defer { if mine == generation { isSyncing = false } }
         var fetches = force || asked
         do {
+            guard let api else { throw VaultError.otherBuild }
             repeat {
                 if syncAgain { fetches = true }
                 syncAgain = false
@@ -227,11 +263,12 @@ final class AppModel {
                     lastSync = .now
                     continue
                 }
-                guard let (vault, content) = try await fetch(key), mine == generation else { return }
+                let (vault, content) = try await fetch(key)
+                guard mine == generation else { return }
                 self.vault = vault
                 revision = content.revision
                 lastSync = content.date
-                try await Task.detached { try keeper.save(content, key: key) }.value
+                try await write { try keeper.save(content, key: key) }
                 guard mine == generation else { return }
                 Suggestions.update(with: vault)
             } while syncAgain
@@ -248,6 +285,7 @@ final class AppModel {
         case .signInAgain, .otherKey:
             needsSignIn = true
             if tell { problem = message(error) }
+        case .unreadable: problem = message(error)
         case .changedElsewhere:
             problem = message(error)
             Task { await sync(force: true) }
@@ -263,21 +301,37 @@ final class AppModel {
 
     /// Sends a change, then brings this phone's copy up to date. False when it failed, which is then on screen.
     private func change(_ work: (VaultAPI) async throws -> Data?) async -> Bool {
-        guard let api, phase == .open else { return false }
-        let mine = generation
+        guard phase == .open, let key else { return false }
+        let mine = generation, person = account?.userID
         do {
+            guard let api else { throw VaultError.otherBuild }
             let answer = try await work(api)
-            guard mine == generation else { return false }
+            accepted += 1
             if let answer {
-                _ = try vault?.replace(with: answer)
+                do { try await take(answer, person: person, key: key) } catch {
+                    if mine == generation { problem = message(error) }
+                }
                 Task { await sync(force: true) }
             }
+            guard mine == generation else { return false }
             return true
         } catch {
             guard mine == generation else { return false }
             failed(error, tell: true)
             return false
         }
+    }
+
+    /// The server has the change already, so this phone keeps it too, even when the next sync fails. Meanwhile the vault may
+    /// have been locked, opened again or signed in to again; then the change goes into the copy that is there now.
+    private func take(_ answer: Data, person: String?, key: StoredKey) async throws {
+        guard let current = self.keeper, account?.userID == person, let id = try AppGroup.cache?.keyID() else { return }
+        if self.key?.key == key.key {
+            try vault?.replace(with: answer)
+            if let vault { Suggestions.update(with: vault) }
+        }
+        // Refused when the copy is under another key by now: it does not open with this one and stays as it is.
+        try await write { try current.save(change: answer, key: StoredKey(id: id, key: key.key)) }
     }
 
     /// `base`: the item as it was when the person began to edit it.

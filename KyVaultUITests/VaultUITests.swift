@@ -68,7 +68,8 @@ final class VaultUITests: XCTestCase {
         XCTAssert(app.buttons["Use your own server"].waitForExistence(timeout: 5))
     }
 
-    /// Turns AutoFill on and fills a page in Safari. `VAULT_PAGE` is a page with a login form on the test server's host.
+    /// Turns AutoFill on and fills a page in Safari. "Vault Staging" is the debug build; the other one may be installed too.
+    /// `VAULT_PAGE` is a page with a login form on the test server's host.
     func testAutoFill() throws {
         let page = try XCTUnwrap(environment["VAULT_PAGE"].flatMap(URL.init(string:)))
         signIn()
@@ -76,7 +77,7 @@ final class VaultUITests: XCTestCase {
         app.buttons["Turn on AutoFill"].tap()
         // iOS opens its own settings here.
         let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
-        let vault = settings.switches.matching(NSPredicate(format: "label BEGINSWITH 'Vault'")).firstMatch
+        let vault = settings.switches.matching(NSPredicate(format: "label BEGINSWITH 'Vault Staging'")).firstMatch
         XCTAssert(vault.waitForExistence(timeout: 10), settings.debugDescription)
         vault.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
         Thread.sleep(forTimeInterval: 2)
@@ -98,7 +99,7 @@ final class VaultUITests: XCTestCase {
         passwords.tap()
         Thread.sleep(forTimeInterval: 3)
         picture("safari-choice")
-        let provider = safari.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Vault'")).firstMatch
+        let provider = safari.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Vault Staging'")).firstMatch
         XCTAssert(provider.waitForExistence(timeout: 5), safari.debugDescription)
         provider.tap()
         let login = safari.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'demo'")).firstMatch
@@ -131,15 +132,7 @@ final class VaultUITests: XCTestCase {
     func testSignInAgain() async throws {
         let address = try XCTUnwrap(environment["VAULT_END"].flatMap(URL.init(string:)))
         signIn()
-        var end = URLRequest(url: address)
-        end.httpMethod = "POST"
-        let (_, answer) = try await URLSession.shared.data(for: end)
-        XCTAssertEqual((answer as? HTTPURLResponse)?.statusCode, 200)
-
-        tab("Settings").tap()
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Sync now'")).firstMatch.tap()
-        XCTAssert(app.alerts.firstMatch.waitForExistence(timeout: 30))
-        app.alerts.buttons.firstMatch.tap()
+        try await endSession(address)
         tab("Vault").tap()
         XCTAssert(app.staticTexts["Fern Mail"].waitForExistence(timeout: 5))
         restartAndUnlock()
@@ -161,6 +154,37 @@ final class VaultUITests: XCTestCase {
         // The new key and the new copy are the ones on this phone now.
         restartAndUnlock()
         XCTAssertFalse(again.waitForExistence(timeout: 5))
+
+        // From the lock screen, where the vault on this phone is opened first.
+        try await endSession(address)
+        app.swipeUp()
+        app.buttons["Lock now"].tap()
+        XCTAssert(unlockButton.waitForExistence(timeout: 5))
+        picture("locked-sign-in-again")
+        app.buttons["Sign in again"].tap()
+        XCTAssert(password.waitForExistence(timeout: 5))
+        password.typeText(environment["VAULT_PASSWORD"]!)
+        app.buttons["Sign in"].firstMatch.tap()
+        for _ in 0..<20 where !tab("Vault").exists {
+            face()
+            if tab("Vault").waitForExistence(timeout: 1) { break }
+        }
+        XCTAssert(password.waitForNonExistence(timeout: 10))
+        tab("Vault").tap()
+        XCTAssert(app.staticTexts["Fern Mail"].waitForExistence(timeout: 10))
+        XCTAssertFalse(again.exists)
+        restartAndUnlock()
+    }
+
+    private func endSession(_ address: URL) async throws {
+        var end = URLRequest(url: address)
+        end.httpMethod = "POST"
+        let (_, answer) = try await URLSession.shared.data(for: end)
+        XCTAssertEqual((answer as? HTTPURLResponse)?.statusCode, 200)
+        tab("Settings").tap()
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Sync now'")).firstMatch.tap()
+        XCTAssert(app.alerts.firstMatch.waitForExistence(timeout: 30))
+        app.alerts.buttons.firstMatch.tap()
     }
 
     /// Control Center covers the app without sending it to the background. A moment is fine, a while is not.
