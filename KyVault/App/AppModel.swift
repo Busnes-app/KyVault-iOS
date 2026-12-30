@@ -29,6 +29,8 @@ final class AppModel {
     /// Changes with every lock and sign-out, so that late answers find nothing to change.
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var syncAgain = false
+    /// How many changes the server has accepted. An answer asked for before the last one may lack it.
+    @ObservationIgnored private var accepted = 0
     /// The last write to the copy on this phone. The next one waits for it.
     @ObservationIgnored private var writing: Task<Void, any Error>?
     @ObservationIgnored private var leftAt: ContinuousClock.Instant?
@@ -176,14 +178,14 @@ final class AppModel {
         }
         let keeper = SignInStore(AppGroup.keychain, cache: AppGroup.cache, isStored: false)
         let api = VaultAPI(session: signedIn.session, transport: transport) { try keeper.save($0) }
-        let revision = try await api.revision(), data = try await api.sync(), key = StoredKey(key: signedIn.key)
-        let vault = try await Task.detached { [old] in try Vault(sync: data, userKey: key.key, isNew: true, replacing: old) }.value
-        try await api.claim(userID: vault.userID, email: vault.email)
+        let key = StoredKey(key: signedIn.key)
+        let (vault, content, session) = try await current { [old] in
+            let (vault, content) = try await Self.fetch(api, key: key, old: old)
+            return (vault, content, await api.session)
+        }
         if let known = account?.userID, known != vault.userID { throw VaultError.otherAccount }
         guard mine == generation else { throw VaultError.cancelled }
 
-        let content = VaultCache.Content(sync: data, revision: revision)
-        let session = await api.session
         try keeper.activate(session, key: key, content: content, replacing: self.keeper)
         self.api = api
         self.keeper = keeper
@@ -214,9 +216,20 @@ final class AppModel {
 
     private func fetch(_ key: StoredKey) async throws -> (Vault, VaultCache.Content) {
         guard let api else { throw VaultError.otherBuild }
+        return try await current { try await Self.fetch(api, key: key, old: self.vault) }
+    }
+
+    /// Asks again when the server has accepted a change from this phone meanwhile.
+    private func current<Answer>(_ ask: () async throws -> Answer) async throws -> Answer {
+        while true {
+            let before = accepted, answer = try await ask()
+            if before == accepted { return answer }
+        }
+    }
+
+    private static func fetch(_ api: VaultAPI, key: StoredKey, old: Vault?) async throws -> (Vault, VaultCache.Content) {
         // Asked first: a change made during the sync then brings another one.
-        let revision = try await api.revision()
-        let data = try await api.sync(), old = self.vault
+        let revision = try await api.revision(), data = try await api.sync()
         let vault = try await Task.detached { try Vault(sync: data, userKey: key.key, isNew: true, replacing: old) }.value
         try await api.claim(userID: vault.userID, email: vault.email)
         return (vault, VaultCache.Content(sync: data, revision: revision))
@@ -252,8 +265,6 @@ final class AppModel {
                 }
                 let (vault, content) = try await fetch(key)
                 guard mine == generation else { return }
-                // A change was saved meanwhile, which this answer may not have yet.
-                if syncAgain { continue }
                 self.vault = vault
                 revision = content.revision
                 lastSync = content.date
@@ -290,32 +301,36 @@ final class AppModel {
 
     /// Sends a change, then brings this phone's copy up to date. False when it failed, which is then on screen.
     private func change(_ work: (VaultAPI) async throws -> Data?) async -> Bool {
-        guard phase == .open, let key, let keeper else { return false }
-        let mine = generation
+        guard phase == .open, let key else { return false }
+        let mine = generation, person = account?.userID
         do {
             guard let api else { throw VaultError.otherBuild }
-            let answer = try await work(api)
-            if let answer {
-                if mine == generation {
-                    syncAgain = isSyncing
-                    _ = try vault?.replace(with: answer)
-                }
-                // The server has it already, so this phone keeps it too, even when it was locked or the next sync fails.
-                do { try await write { try keeper.save(change: answer, key: key) } } catch {
+            if let answer = try await work(api) {
+                accepted += 1
+                do { try await take(answer, person: person, key: key) } catch {
                     if mine == generation { problem = message(error) }
                 }
-            }
-            guard mine == generation else { return false }
-            if answer != nil {
-                if let vault { Suggestions.update(with: vault) }
                 Task { await sync(force: true) }
             }
+            guard mine == generation else { return false }
             return true
         } catch {
             guard mine == generation else { return false }
             failed(error, tell: true)
             return false
         }
+    }
+
+    /// The server has the change already, so this phone keeps it too, even when the next sync fails. Meanwhile the vault may
+    /// have been locked, opened again or signed in to again; then the change goes into the copy that is there now.
+    private func take(_ answer: Data, person: String?, key: StoredKey) async throws {
+        guard let current = self.keeper, account?.userID == person, let id = try AppGroup.cache?.keyID() else { return }
+        if self.key?.key == key.key {
+            _ = try vault?.replace(with: answer)
+            if let vault { Suggestions.update(with: vault) }
+        }
+        // A copy under another key does not open with this one and stays as it is.
+        try await write { try current.save(change: answer, key: StoredKey(id: id, key: key.key)) }
     }
 
     /// `base`: the item as it was when the person began to edit it.
