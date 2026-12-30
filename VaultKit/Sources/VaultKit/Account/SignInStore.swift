@@ -53,12 +53,14 @@ public final class SignInStore: Sendable {
         }
     }
 
-    /// Keeps a change the server has accepted in the copy on this phone.
+    /// Keeps a change the server has accepted in the copy on this phone, unless it would make an item unreadable here.
     public func save(change answer: Data, key: StoredKey) throws {
         try state.withLock { state in
             guard case .active = state else { throw VaultError.cancelled }
             guard let cache, var content = cache.load(key: key) else { throw VaultError.storage }
+            var vault = try Vault(sync: content.sync, userKey: key.key)
             try content.replace(with: answer)
+            try vault.replace(with: answer)
             try cache.save(content, key: key)
         }
     }

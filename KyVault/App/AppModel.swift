@@ -305,8 +305,9 @@ final class AppModel {
         let mine = generation, person = account?.userID
         do {
             guard let api else { throw VaultError.otherBuild }
-            if let answer = try await work(api) {
-                accepted += 1
+            let answer = try await work(api)
+            accepted += 1
+            if let answer {
                 do { try await take(answer, person: person, key: key) } catch {
                     if mine == generation { problem = message(error) }
                 }
@@ -326,10 +327,10 @@ final class AppModel {
     private func take(_ answer: Data, person: String?, key: StoredKey) async throws {
         guard let current = self.keeper, account?.userID == person, let id = try AppGroup.cache?.keyID() else { return }
         if self.key?.key == key.key {
-            _ = try vault?.replace(with: answer)
+            try vault?.replace(with: answer)
             if let vault { Suggestions.update(with: vault) }
         }
-        // A copy under another key does not open with this one and stays as it is.
+        // Refused when the copy is under another key by now: it does not open with this one and stays as it is.
         try await write { try current.save(change: answer, key: StoredKey(id: id, key: key.key)) }
     }
 

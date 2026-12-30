@@ -154,10 +154,13 @@ public struct Vault: Sendable {
         return most(account.compactMap { opens($0, userKey) }) && most(shared) && shared.contains(true)
     }
 
-    /// Takes over the server's answer to a change, without a full sync.
+    /// Takes over the server's answer to a change, without a full sync. An answer that can't be read here changes nothing,
+    /// unless the item was already one this phone can't read.
+    @discardableResult
     public mutating func replace(with answer: Data) throws -> VaultItem {
         let cipher = try JSON(parsing: answer)
-        guard let item = read(cipher) else { throw CryptoError.malformed }
+        guard let item = read(cipher), item.content != nil || items.contains(where: { $0.id == item.id && $0.content == nil })
+        else { throw VaultError.unreadable }
         items.removeAll { $0.id == item.id }
         items.append(item)
         raw[item.id] = cipher
